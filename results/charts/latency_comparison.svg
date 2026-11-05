@@ -9,23 +9,23 @@
   <text x="170" y="80" class="label" text-anchor="middle" font-weight="bold">Median Latency (ms)</text>
   <line x1="90" y1="260" x2="290" y2="260" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="100" y="257.0" width="36" height="3.0" fill="#64748b" rx="3"/>
-  <text x="118" y="251.0" class="bar-label" text-anchor="middle">0.01</text>
-  <rect x="145" y="248.4" width="36" height="11.6" fill="#0284c7" rx="3"/>
-  <text x="163" y="242.4" class="bar-label" text-anchor="middle">0.14</text>
-  <rect x="190" y="182.6" width="36" height="77.4" fill="#d97706" rx="3"/>
-  <text x="208" y="176.6" class="bar-label" text-anchor="middle">0.93</text>
-  <rect x="235" y="204.9" width="36" height="55.1" fill="#6366f1" rx="3"/>
-  <text x="253" y="198.9" class="bar-label" text-anchor="middle">0.66</text>
+  <text x="118" y="251.0" class="bar-label" text-anchor="middle">0.02</text>
+  <rect x="145" y="248.9" width="36" height="11.1" fill="#0284c7" rx="3"/>
+  <text x="163" y="242.9" class="bar-label" text-anchor="middle">8.79</text>
+  <rect x="190" y="211.1" width="36" height="48.9" fill="#d97706" rx="3"/>
+  <text x="208" y="205.1" class="bar-label" text-anchor="middle">38.52</text>
+  <rect x="235" y="199.4" width="36" height="60.6" fill="#6366f1" rx="3"/>
+  <text x="253" y="193.4" class="bar-label" text-anchor="middle">47.77</text>
   <text x="470" y="80" class="label" text-anchor="middle" font-weight="bold">P95 Latency (ms)</text>
   <line x1="390" y1="260" x2="590" y2="260" stroke="#cbd5e1" stroke-width="1"/>
-  <rect x="400" y="254.5" width="36" height="5.5" fill="#64748b" rx="3"/>
-  <text x="418" y="248.5" class="bar-label" text-anchor="middle">0.07</text>
-  <rect x="445" y="239.8" width="36" height="20.2" fill="#0284c7" rx="3"/>
-  <text x="463" y="233.8" class="bar-label" text-anchor="middle">0.24</text>
+  <rect x="400" y="257.0" width="36" height="3.0" fill="#64748b" rx="3"/>
+  <text x="418" y="251.0" class="bar-label" text-anchor="middle">0.09</text>
+  <rect x="445" y="245.4" width="36" height="14.6" fill="#0284c7" rx="3"/>
+  <text x="463" y="239.4" class="bar-label" text-anchor="middle">11.54</text>
   <rect x="490" y="100.0" width="36" height="160.0" fill="#d97706" rx="3"/>
-  <text x="508" y="94.0" class="bar-label" text-anchor="middle">1.92</text>
-  <rect x="535" y="138.1" width="36" height="121.9" fill="#6366f1" rx="3"/>
-  <text x="553" y="132.1" class="bar-label" text-anchor="middle">1.46</text>
+  <text x="508" y="94.0" class="bar-label" text-anchor="middle">126.08</text>
+  <rect x="535" y="101.7" width="36" height="158.3" fill="#6366f1" rx="3"/>
+  <text x="553" y="95.7" class="bar-label" text-anchor="middle">124.72</text>
   <rect x="50" y="310" width="14" height="14" fill="#64748b" rx="2"/>
   <text x="70" y="321" class="label">Unprotected</text>
   <rect x="230" y="310" width="14" height="14" fill="#0284c7" rx="2"/>

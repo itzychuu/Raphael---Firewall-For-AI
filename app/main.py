@@ -1,7 +1,8 @@
+from contextlib import asynccontextmanager
 import datetime
 import logging
 import uuid
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 import os
 import secrets
 import requests
@@ -10,16 +11,33 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.agent.agent import OLLAMA_URL, run_agent_loop
-from app.firewall.audit import get_audit_events, log_audit_event
+from app.database.storage import storage
+from app.firewall.audit import get_audit_events, log_audit_event, mask_sensitive_data
 from app.firewall.behavior_models import BehavioralEvent, BehavioralEventType
-from app.firewall.confirmation import canonical_action_id, get_challenge_info, validate_and_consume_challenge
+from app.firewall.confirmation import (
+    approve_action,
+    canonical_action_id,
+    execute_approved_action,
+    get_approval,
+    get_challenge_info,
+    list_pending_approvals,
+    reject_action,
+    validate_and_consume_challenge,
+)
 from app.firewall.dlp_detector import scan_data_for_dlp
 from app.firewall.gateway import inspect_input
 from app.firewall.output_firewall import inspect_output
+from app.firewall.rate_limiter import rate_limiter
 from app.firewall.redaction import redact_structured_data
 from app.firewall.session_history import session_history
 from app.firewall.tool_firewall import tool_registry
 from app.models.schemas import (
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    ApprovalExecuteRequest,
+    ApprovalExecuteResponse,
+    ApprovalRecordResponse,
+    ApprovalStatus,
     AuditEventType,
     ChatRequest,
     ChatResponse,
@@ -29,15 +47,33 @@ from app.models.schemas import (
     InspectResponse,
     OutputInspectRequest,
     OutputInspectResponse,
+    PendingApprovalsResponse,
     SecurityContext,
 )
 
 logger = logging.getLogger("raphael.api")
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Safe startup: prune stale expired approvals
+    try:
+        storage.prune_expired_records()
+    except Exception as e:
+        logger.warning(f"Error during startup record pruning: {e}")
+    yield
+    # Safe shutdown: close persistent storage
+    try:
+        storage.close()
+    except Exception as e:
+        logger.warning(f"Error closing storage on shutdown: {e}")
+
+
 app = FastAPI(
     title="RAPHAEL Security Gateway",
     description="Runtime security gateway and controlled execution boundary for AI agents.",
-    version="0.3.0",
+    version="0.5.0",
+    lifespan=lifespan,
 )
 
 
@@ -107,8 +143,24 @@ def health_check():
 
 
 @app.post("/inspect", response_model=InspectResponse)
-def inspect_endpoint(payload: InspectRequest):
+def inspect_endpoint(payload: InspectRequest, request: Request):
     """Inspect input for prompt injection and security risks without invoking LLM or tools."""
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    rate_res = rate_limiter.check_request_rate(client_ip)
+    if not rate_res.allowed:
+        log_audit_event(
+            event_type=AuditEventType.RATE_LIMIT_EXCEEDED,
+            policy_decision=Decision.BLOCK,
+            outcome="inspect_rate_limit_exceeded",
+            risk_score=70,
+            details={"client_ip": client_ip, "reason": rate_res.reason},
+        )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"status": "error", "error": rate_res.reason, "retry_after": rate_res.retry_after},
+            headers={"Retry-After": str(rate_res.retry_after)},
+        )
+
     corr_id = str(uuid.uuid4())
     result = inspect_input(payload.message, correlation_id=corr_id)
 
@@ -122,7 +174,7 @@ def inspect_endpoint(payload: InspectRequest):
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat_endpoint(payload: ChatRequest):
+def chat_endpoint(payload: ChatRequest, request: Request):
     """Guarded chat execution pipeline.
 
     1. Input validation & prompt injection analysis via Input Firewall.
@@ -131,6 +183,33 @@ def chat_endpoint(payload: ChatRequest):
     4. Structured auditing and safe response generation.
     """
     corr_id = payload.correlation_id or str(uuid.uuid4())
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    rate_key = f"{client_ip}:{corr_id}"
+
+    rate_res = rate_limiter.check_request_rate(rate_key)
+    if not rate_res.allowed:
+        log_audit_event(
+            event_type=AuditEventType.RATE_LIMIT_EXCEEDED,
+            policy_decision=Decision.BLOCK,
+            outcome="chat_rate_limit_exceeded",
+            risk_score=70,
+            correlation_id=corr_id,
+            details={"rate_key": rate_key, "reason": rate_res.reason},
+        )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "status": "rate_limited",
+                "response": rate_res.reason,
+                "decision": "BLOCK",
+                "risk": 70,
+                "tool_calls": [],
+                "audit_id": corr_id,
+                "reason": rate_res.reason,
+                "retry_after": rate_res.retry_after,
+            },
+            headers={"Retry-After": str(rate_res.retry_after)},
+        )
 
     # Step 1: Input Firewall Inspection
     inspection = inspect_input(payload.message, correlation_id=corr_id)
@@ -361,4 +440,154 @@ def inspect_output_endpoint(payload: OutputInspectRequest):
         explanation=result.explanation,
         redacted_content=result.redacted_content,
         release_permitted=result.release_permitted,
+    )
+
+
+# ================= WORKSTREAM 1: HUMAN APPROVAL WORKFLOW ENDPOINTS =================
+
+@app.get("/approvals/pending", response_model=PendingApprovalsResponse)
+def get_pending_approvals(session_id: Optional[str] = None):
+    """List all pending confirmation challenges awaiting human approval."""
+    approvals = list_pending_approvals(session_id=session_id)
+    records = []
+    for a in approvals:
+        safe_params = mask_sensitive_data(a.parameters)
+        records.append(
+            ApprovalRecordResponse(
+                approval_id=a.approval_id,
+                session_id=a.session_id,
+                user_id=a.user_id,
+                tool_name=a.tool_name,
+                parameters=safe_params,
+                risk_score=a.risk_score,
+                policy_decision=a.policy_decision,
+                reason=a.reason,
+                status=a.status,
+                created_at=a.created_at,
+                expires_at=a.expires_at,
+                resolved_at=a.resolved_at,
+                resolved_by=a.resolved_by,
+                resolution_reason=a.resolution_reason,
+                confirmation_token=a.token if a.status == ApprovalStatus.APPROVED else None,
+            )
+        )
+    return PendingApprovalsResponse(count=len(records), approvals=records)
+
+
+@app.get("/approvals/{approval_id}", response_model=ApprovalRecordResponse)
+def get_approval_endpoint(approval_id: str):
+    """Retrieve details and status for a specific approval challenge."""
+    appr = get_approval(approval_id)
+    if not appr:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Approval request '{approval_id}' was not found.",
+        )
+    safe_params = mask_sensitive_data(appr.parameters)
+    return ApprovalRecordResponse(
+        approval_id=appr.approval_id,
+        session_id=appr.session_id,
+        user_id=appr.user_id,
+        tool_name=appr.tool_name,
+        parameters=safe_params,
+        risk_score=appr.risk_score,
+        policy_decision=appr.policy_decision,
+        reason=appr.reason,
+        status=appr.status,
+        created_at=appr.created_at,
+        expires_at=appr.expires_at,
+        resolved_at=appr.resolved_at,
+        resolved_by=appr.resolved_by,
+        resolution_reason=appr.resolution_reason,
+        confirmation_token=appr.token if appr.status == ApprovalStatus.APPROVED else None,
+    )
+
+
+@app.post("/approvals/{approval_id}/approve", response_model=ApprovalDecisionResponse)
+def approve_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest] = None):
+    """Explicitly grant human approval for a pending action."""
+    resolution_reason = payload.resolution_reason if payload else "Human approved"
+    success, token, err_msg = approve_action(
+        approval_id=approval_id,
+        resolved_by="security_officer",
+        resolution_reason=resolution_reason,
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=err_msg or "Failed to approve action",
+        )
+    return ApprovalDecisionResponse(
+        status="success",
+        approval_id=approval_id,
+        approval_status=ApprovalStatus.APPROVED,
+        message="Action approved successfully. Use the provided confirmation_token to execute.",
+        confirmation_token=token,
+    )
+
+
+@app.post("/approvals/{approval_id}/reject", response_model=ApprovalDecisionResponse)
+def reject_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest] = None):
+    """Explicitly reject a pending action, revoking its token immediately."""
+    resolution_reason = payload.resolution_reason if payload else "Human rejected"
+    success, err_msg = reject_action(
+        approval_id=approval_id,
+        resolved_by="security_officer",
+        resolution_reason=resolution_reason,
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=err_msg or "Failed to reject action",
+        )
+    return ApprovalDecisionResponse(
+        status="success",
+        approval_id=approval_id,
+        approval_status=ApprovalStatus.REJECTED,
+        message="Action rejected successfully. Token has been revoked.",
+        confirmation_token=None,
+    )
+
+
+@app.post("/approvals/{approval_id}/execute", response_model=ApprovalExecuteResponse)
+def execute_approval_endpoint(
+    approval_id: str,
+    payload: Optional[ApprovalExecuteRequest] = None,
+):
+    """Directly execute an approved action through the security gateway.
+
+    Provides a deterministic, safe execution flow that executes the human-approved
+    parameters without relying on stochastic LLM re-prompting. Enforces:
+    - Status must be APPROVED (fails closed on PENDING, EXPIRED, REJECTED, or EXECUTED)
+    - Pre-execution least privilege check
+    - Strict schema validation
+    - Atomic replay prevention (single execution guarantee)
+    - Mock sandboxed execution
+    - Point A Output Firewall DLP inspection
+    - Structured audit logging
+    """
+    token = payload.confirmation_token if payload else None
+    user_id = payload.user_id if payload else None
+
+    success, result_data, err_msg, status_code = execute_approved_action(
+        approval_id=approval_id,
+        confirmation_token=token,
+        user_id=user_id,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status_code,
+            detail=err_msg or "Execution failed",
+        )
+
+    return ApprovalExecuteResponse(
+        status="success",
+        approval_id=approval_id,
+        approval_status=ApprovalStatus.EXECUTED,
+        tool=result_data["tool"],
+        result=result_data["result"],
+        decision=result_data["decision"],
+        risk=result_data.get("risk", 0),
+        output_inspection=result_data.get("output_inspection"),
     )

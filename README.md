@@ -25,7 +25,8 @@ RAPHAEL places a multi-layered security boundary around both the LLM and the too
 | **Phase 3** | Tool Firewall & Controlled Execution | **COMPLETED** | Central tool registry, Pydantic argument validation, least-privilege authorization, confirmation enforcement, safe execution sandbox, agent loop with iteration & tool call limits, FastAPI REST API (`/health`, `/inspect`, `/chat`), and structured audit logging |
 | **Phase 4** | Behavioral Risk Engine | **COMPLETED** | Cross-stage correlation between user intent, session action history, target data sensitivity, and tool chaining; multi-indicator explainable risk scoring; security invariant enforcement; session history isolation |
 | **Phase 5** | Output Firewall & Data Loss Prevention | **COMPLETED** | Two-stage output inspection (pre-LLM tool masking & post-LLM response inspection), deterministic DLP pattern engine, data provenance tracking, least-privilege disclosure policy, and idempotent redaction |
-| **Phase 6** | Full Evaluation & Testing | *Future Work* | Comparative benchmark evaluation (No Firewall vs. Rule Baseline vs. RAPHAEL with Behavioral & Output protection), detection precision/recall, false positive rate, latency overhead, and mitigation reporting |
+| **Phase 6** | Full Evaluation & Testing | **COMPLETED** | Comparative 4-way benchmark evaluation across 114 scenarios (Unprotected vs Rule Baseline vs BRE Ablation vs Full RAPHAEL), detection precision/recall, latency overhead, and empirical ablation reporting |
+| **Priority 1** | Security Enforcement Hardening | **COMPLETED** | Human approval workflow endpoints, multi-dimensional rate limiting with security cooldown, SQLite persistent session and audit storage, and cryptographic HMAC confirmation token lifecycle |
 
 ---
 
@@ -259,12 +260,46 @@ Retrieves tracked behavioral events for a specific session for evaluation and re
 
 ---
 
-## 9. Running Tests
+### 6. `GET /approvals/pending`
+Lists all pending confirmation challenges awaiting human security review. Optionally filters by `session_id`. Sensitive parameters are masked.
+
+### 7. `GET /approvals/{approval_id}`
+Retrieves details, risk score, decision reason, expiration, and masked arguments for a specific pending or resolved approval.
+
+### 8. `POST /approvals/{approval_id}/approve`
+Explicitly approves a pending action challenge. Emits a cryptographically signed, single-use `confirmation_token` and records an `approval_granted` audit event.
+
+### 9. `POST /approvals/{approval_id}/reject`
+Explicitly rejects a pending action challenge, revokes the associated token immediately, transitions status to `REJECTED`, and records an `approval_rejected` audit event.
+
+---
+
+## 9. Priority 1 Security Configuration & Environment Variables
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `RAPHAEL_DB_PATH` | `data/raphael.db` | File path for persistent SQLite database storing audit logs, session events, and approvals. |
+| `RAPHAEL_SECRET_KEY` | Auto-generated in memory | Secret key used to sign and verify HMAC-SHA256 confirmation tokens (`v1.<id>.<sig>`). |
+| `RAPHAEL_RATE_LIMIT_ENABLED` | `true` | Toggle process-local sliding-window rate limiting. |
+| `RAPHAEL_RATE_LIMIT_REQUESTS_PER_MINUTE` | `60` | Ingress request rate limit per client/session (returns HTTP 429 with `Retry-After`). |
+| `RAPHAEL_RATE_LIMIT_TOOL_CALLS_PER_MINUTE` | `20` | Maximum tool invocations per session per minute. |
+| `RAPHAEL_RATE_LIMIT_SENSITIVE_CALLS_PER_MINUTE` | `5` | Maximum sensitive tool invocations (confidential file/db) per session per minute. |
+| `RAPHAEL_RATE_LIMIT_DENIED_ACTIONS_MAX` | `3` | Maximum denied actions before session is placed into security cooldown. |
+| `RAPHAEL_RATE_LIMIT_DENIED_ACTIONS_WINDOW` | `60` | Sliding window duration (seconds) for denied action counting. |
+| `RAPHAEL_RATE_LIMIT_DENIED_COOLDOWN` | `60` | Cooldown duration (seconds) during which requests from offending sessions are rejected. |
+| `RAPHAEL_RESEARCH_TOKEN` | *Unset (disabled)* | Required bearer token for accessing research telemetry via `/behavior/session/{session_id}`. |
+
+> [!NOTE]
+> **Single-Process Scope**: The SQLite database and rate limiter operate locally within a single process. In distributed production environments with multiple application workers, rate limiting requires a centralized store (e.g. Redis) and distributed database (PostgreSQL) with mutual TLS.
+
+---
+
+## 10. Running Tests
 
 The test suite runs entirely offline without requiring a live Ollama server:
 
 ```powershell
-# Run all 99 offline unit and integration tests across Phases 1-6
+# Run all 158 offline unit and integration tests across Phases 1-6 & Priority 1
 .\.venv\Scripts\pytest.exe -v --ignore=tests/test_agent.py
 ```
 

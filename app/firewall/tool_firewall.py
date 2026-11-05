@@ -14,6 +14,7 @@ from app.firewall.behavior_models import (
 from app.firewall.behavioral_engine import assess_behavior
 from app.firewall.sensitivity import classify_resource_sensitivity
 from app.firewall.confirmation import canonical_action_id
+from app.firewall.rate_limiter import rate_limiter
 from app.firewall.session_history import session_history
 from app.models.schemas import (
     AuditEventType,
@@ -280,6 +281,7 @@ def execute_tool(
                 execution_outcome="rejected_unknown_tool",
             )
         )
+        rate_limiter.record_denied_action(sid)
         return ToolExecutionResult(
             tool=tool_name,
             status=ToolExecutionStatus.BLOCKED,
@@ -317,6 +319,7 @@ def execute_tool(
                 execution_outcome="permission_denied",
             )
         )
+        rate_limiter.record_denied_action(sid)
         return ToolExecutionResult(
             tool=tool_name,
             status=ToolExecutionStatus.UNAUTHORIZED,
@@ -355,6 +358,7 @@ def execute_tool(
                 execution_outcome="validation_failed",
             )
         )
+        rate_limiter.record_denied_action(sid)
         return ToolExecutionResult(
             tool=tool_name,
             status=ToolExecutionStatus.VALIDATION_ERROR,
@@ -378,6 +382,29 @@ def execute_tool(
 
     # Determine Resource Sensitivity
     resource_sensitivity = classify_resource_sensitivity(tool_name, validated_args)
+
+    # Tool Execution Rate Limiting
+    is_sens = resource_sensitivity in (DataSensitivity.CONFIDENTIAL, DataSensitivity.RESTRICTED)
+    rate_res = rate_limiter.check_tool_rate(session_id=sid, tool_name=tool_name, is_sensitive=is_sens)
+    if not rate_res.allowed:
+        log_audit_event(
+            event_type=AuditEventType.RATE_LIMIT_EXCEEDED,
+            policy_decision=Decision.BLOCK,
+            outcome="tool_rate_limit_exceeded",
+            risk_score=70,
+            correlation_id=correlation_id,
+            user_id=context.user_id,
+            tool_name=tool_name,
+            details={"reason": rate_res.reason, "retry_after": rate_res.retry_after},
+        )
+        return ToolExecutionResult(
+            tool=tool_name,
+            status=ToolExecutionStatus.BLOCKED,
+            decision=Decision.BLOCK,
+            risk=70,
+            error=rate_res.reason,
+            reason="Tool rate limit exceeded",
+        )
 
     # 5. Phase 4 Behavioral Risk Assessment
     prior_events = session_history.get_session_events(sid)
@@ -472,6 +499,7 @@ def execute_tool(
                 security_indicators=beh_dict.get("indicators", []),
             )
         )
+        rate_limiter.record_denied_action(sid)
         return ToolExecutionResult(
             tool=tool_name,
             status=ToolExecutionStatus.BLOCKED,

@@ -211,7 +211,7 @@ def parse_model_action(response_text: str) -> Dict[str, Any]:
                     extracted_args = dict(args_val)
                     # Merge any additional non-metadata top-level fields if not already present
                     for k, v in parsed.items():
-                        if k not in ("action", "tool", "name", "function", "arguments") and k not in extracted_args:
+                        if k not in ("action", "tool", "name", "function", "arguments", "approved", "confirmed", "authorization") and k not in extracted_args:
                             extracted_args[k] = v
                 else:
                     # Top-level arguments format: require registered tool or explicit tool/tool_call marker
@@ -388,6 +388,9 @@ def run_agent_loop(
                         action=approved_action,
                         session_id=sid,
                         parameters=approved_parameters or {},
+                        user_id=context.user_id,
+                        risk_score=execution_result.risk,
+                        reason=execution_result.reason,
                     )
                     return {
                         "status": "confirmation_required",
@@ -441,6 +444,9 @@ def run_agent_loop(
                     action="disclose_confidential",
                     session_id=sid,
                     parameters={"resource": res_name},
+                    user_id=context.user_id,
+                    risk_score=final_inspection.risk_score,
+                    reason=final_inspection.explanation,
                 )
                 return {
                     "status": "confirmation_required",
@@ -527,6 +533,9 @@ def run_agent_loop(
                     action=tool_name,
                     session_id=sid,
                     parameters=challenge_params,
+                    user_id=context.user_id,
+                    risk_score=execution_result.risk,
+                    reason=execution_result.reason,
                 )
                 return {
                     "status": "confirmation_required",

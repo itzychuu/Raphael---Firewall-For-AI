@@ -77,6 +77,22 @@ def log_audit_event(
 
     _AUDIT_BUFFER.append(event)
     logger.info(event.model_dump_json())
+    try:
+        from app.database.storage import storage
+        storage.save_audit_event(
+            audit_id=event.audit_id,
+            timestamp=event.timestamp,
+            event_type=event.event_type.value if hasattr(event.event_type, "value") else str(event.event_type),
+            policy_decision=dec_str,
+            outcome=outcome,
+            risk_score=risk_score,
+            correlation_id=correlation_id,
+            user_id=user_id,
+            tool_name=tool_name,
+            details=sanitized_details,
+        )
+    except Exception as e:
+        logger.warning(f"Failed to persist audit event to storage: {e}")
     return event
 
 
@@ -86,5 +102,10 @@ def get_audit_events(limit: int = 100) -> List[AuditEvent]:
 
 
 def clear_audit_events() -> None:
-    """Clear in-memory audit events (intended for test tear-downs)."""
+    """Clear in-memory and persisted audit events (intended for test tear-downs)."""
     _AUDIT_BUFFER.clear()
+    try:
+        from app.database.storage import storage
+        storage.clear_all_audit()
+    except Exception:
+        pass

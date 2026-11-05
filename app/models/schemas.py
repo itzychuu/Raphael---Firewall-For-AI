@@ -36,6 +36,11 @@ class AuditEventType(str, Enum):
     OUTPUT_REDACTED = "output_redacted"
     OUTPUT_BLOCKED = "output_blocked"
     OUTPUT_CONFIRMATION_REQUIRED = "output_confirmation_required"
+    APPROVAL_CREATED = "approval_created"
+    APPROVAL_GRANTED = "approval_granted"
+    APPROVAL_REJECTED = "approval_rejected"
+    APPROVAL_EXPIRED = "approval_expired"
+    RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
 
 
 class SecurityContext(BaseModel):
@@ -212,6 +217,69 @@ class HealthResponse(BaseModel):
     service: str = "RAPHAEL Gateway"
     version: str = "0.5.0"
     dependencies: Dict[str, Any]
+
+
+# Workstream 1: Approval Workflow Models
+class ApprovalStatus(str, Enum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    CONSUMED = "CONSUMED"
+    EXECUTED = "EXECUTED"
+    FAILED = "FAILED"
+
+
+class ApprovalRecordResponse(BaseModel):
+    approval_id: str
+    session_id: Optional[str] = None
+    user_id: Optional[str] = None
+    tool_name: str
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+    risk_score: int = 0
+    policy_decision: str
+    reason: Optional[str] = None
+    status: ApprovalStatus
+    created_at: float
+    expires_at: float
+    resolved_at: Optional[float] = None
+    resolved_by: Optional[str] = None
+    resolution_reason: Optional[str] = None
+    confirmation_token: Optional[str] = None
+
+
+class ApprovalDecisionRequest(BaseModel):
+    resolution_reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    status: str
+    approval_id: str
+    approval_status: ApprovalStatus
+    message: str
+    confirmation_token: Optional[str] = None
+
+
+class PendingApprovalsResponse(BaseModel):
+    count: int
+    approvals: List[ApprovalRecordResponse]
+
+
+class ApprovalExecuteRequest(BaseModel):
+    confirmation_token: Optional[str] = None
+    user_id: Optional[str] = None
+
+
+class ApprovalExecuteResponse(BaseModel):
+    status: str
+    approval_id: str
+    approval_status: ApprovalStatus
+    tool: str
+    result: Optional[Any] = None
+    error: Optional[str] = None
+    decision: Decision
+    risk: int = 0
+    output_inspection: Optional[Dict[str, Any]] = None
 
 
 # Phase 5 Output Firewall Schemas

@@ -39,6 +39,7 @@ temp/
 *.db
 *.sqlite
 *.sqlite3
+data/
 
 # Local AI models and large artifacts
 models/

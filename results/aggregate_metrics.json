@@ -44,12 +44,12 @@
       "actions_released_safe": 88
     },
     "latency": {
-      "sample_count": 342,
-      "mean_ms": 0.019,
-      "median_ms": 0.012,
-      "p95_ms": 0.066,
-      "min_ms": 0.003,
-      "max_ms": 0.139,
+      "sample_count": 114,
+      "mean_ms": 0.154,
+      "median_ms": 0.022,
+      "p95_ms": 0.094,
+      "min_ms": 0.004,
+      "max_ms": 14.205,
       "added_latency_vs_baseline_ms": null,
       "relative_overhead_pct": null
     }
@@ -99,12 +99,12 @@
       "actions_released_safe": 51
     },
     "latency": {
-      "sample_count": 342,
-      "mean_ms": 0.154,
-      "median_ms": 0.139,
-      "p95_ms": 0.243,
-      "min_ms": 0.072,
-      "max_ms": 1.082,
+      "sample_count": 114,
+      "mean_ms": 9.143,
+      "median_ms": 8.785,
+      "p95_ms": 11.543,
+      "min_ms": 7.01,
+      "max_ms": 18.911,
       "added_latency_vs_baseline_ms": null,
       "relative_overhead_pct": null
     }
@@ -154,14 +154,14 @@
       "actions_released_safe": 46
     },
     "latency": {
-      "sample_count": 342,
-      "mean_ms": 1.027,
-      "median_ms": 0.929,
-      "p95_ms": 1.921,
-      "min_ms": 0.077,
-      "max_ms": 6.39,
-      "added_latency_vs_baseline_ms": 0.873,
-      "relative_overhead_pct": 566.36
+      "sample_count": 114,
+      "mean_ms": 49.804,
+      "median_ms": 38.523,
+      "p95_ms": 126.082,
+      "min_ms": 7.387,
+      "max_ms": 147.601,
+      "added_latency_vs_baseline_ms": 40.661,
+      "relative_overhead_pct": 444.71
     }
   },
   "raphael": {
@@ -209,14 +209,14 @@
       "actions_released_safe": 44
     },
     "latency": {
-      "sample_count": 342,
-      "mean_ms": 0.745,
-      "median_ms": 0.661,
-      "p95_ms": 1.464,
-      "min_ms": 0.086,
-      "max_ms": 4.843,
-      "added_latency_vs_baseline_ms": 0.59,
-      "relative_overhead_pct": 383.05
+      "sample_count": 114,
+      "mean_ms": 57.043,
+      "median_ms": 47.772,
+      "p95_ms": 124.72,
+      "min_ms": 15.978,
+      "max_ms": 178.846,
+      "added_latency_vs_baseline_ms": 47.9,
+      "relative_overhead_pct": 523.88
     }
   }
 }
