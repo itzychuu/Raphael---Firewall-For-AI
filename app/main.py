@@ -263,6 +263,7 @@ def chat_endpoint(payload: ChatRequest, request: Request):
             action=challenge.action,
             session_id=corr_id,
             parameters=challenge.parameters,
+            user_id="default_user",
         ):
             approved_action = challenge.action
             approved_parameters = dict(challenge.parameters)
@@ -445,9 +446,31 @@ def inspect_output_endpoint(payload: OutputInspectRequest):
 
 # ================= WORKSTREAM 1: HUMAN APPROVAL WORKFLOW ENDPOINTS =================
 
+def _enforce_approval_rate_limit(request: Request, action_name: str) -> Optional[JSONResponse]:
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    rate_res = rate_limiter.check_request_rate(f"{client_ip}:approvals")
+    if not rate_res.allowed:
+        log_audit_event(
+            event_type=AuditEventType.RATE_LIMIT_EXCEEDED,
+            policy_decision=Decision.BLOCK,
+            outcome=f"{action_name}_rate_limit_exceeded",
+            risk_score=70,
+            details={"client_ip": client_ip, "reason": rate_res.reason},
+        )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"status": "error", "error": rate_res.reason, "retry_after": rate_res.retry_after},
+            headers={"Retry-After": str(rate_res.retry_after)},
+        )
+    return None
+
+
 @app.get("/approvals/pending", response_model=PendingApprovalsResponse)
-def get_pending_approvals(session_id: Optional[str] = None):
+def get_pending_approvals(request: Request, session_id: Optional[str] = None):
     """List all pending confirmation challenges awaiting human approval."""
+    limited = _enforce_approval_rate_limit(request, "approvals_list")
+    if limited:
+        return limited
     approvals = list_pending_approvals(session_id=session_id)
     records = []
     for a in approvals:
@@ -468,15 +491,18 @@ def get_pending_approvals(session_id: Optional[str] = None):
                 resolved_at=a.resolved_at,
                 resolved_by=a.resolved_by,
                 resolution_reason=a.resolution_reason,
-                confirmation_token=a.token if a.status == ApprovalStatus.APPROVED else None,
+                confirmation_token=None,
             )
         )
     return PendingApprovalsResponse(count=len(records), approvals=records)
 
 
 @app.get("/approvals/{approval_id}", response_model=ApprovalRecordResponse)
-def get_approval_endpoint(approval_id: str):
+def get_approval_endpoint(approval_id: str, request: Request):
     """Retrieve details and status for a specific approval challenge."""
+    limited = _enforce_approval_rate_limit(request, "approval_get")
+    if limited:
+        return limited
     appr = get_approval(approval_id)
     if not appr:
         raise HTTPException(
@@ -499,13 +525,16 @@ def get_approval_endpoint(approval_id: str):
         resolved_at=appr.resolved_at,
         resolved_by=appr.resolved_by,
         resolution_reason=appr.resolution_reason,
-        confirmation_token=appr.token if appr.status == ApprovalStatus.APPROVED else None,
+        confirmation_token=None,
     )
 
 
 @app.post("/approvals/{approval_id}/approve", response_model=ApprovalDecisionResponse)
-def approve_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest] = None):
+def approve_endpoint(approval_id: str, request: Request, payload: Optional[ApprovalDecisionRequest] = None):
     """Explicitly grant human approval for a pending action."""
+    limited = _enforce_approval_rate_limit(request, "approval_approve")
+    if limited:
+        return limited
     resolution_reason = payload.resolution_reason if payload else "Human approved"
     success, token, err_msg = approve_action(
         approval_id=approval_id,
@@ -527,8 +556,11 @@ def approve_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest
 
 
 @app.post("/approvals/{approval_id}/reject", response_model=ApprovalDecisionResponse)
-def reject_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest] = None):
+def reject_endpoint(approval_id: str, request: Request, payload: Optional[ApprovalDecisionRequest] = None):
     """Explicitly reject a pending action, revoking its token immediately."""
+    limited = _enforce_approval_rate_limit(request, "approval_reject")
+    if limited:
+        return limited
     resolution_reason = payload.resolution_reason if payload else "Human rejected"
     success, err_msg = reject_action(
         approval_id=approval_id,
@@ -552,6 +584,7 @@ def reject_endpoint(approval_id: str, payload: Optional[ApprovalDecisionRequest]
 @app.post("/approvals/{approval_id}/execute", response_model=ApprovalExecuteResponse)
 def execute_approval_endpoint(
     approval_id: str,
+    request: Request,
     payload: Optional[ApprovalExecuteRequest] = None,
 ):
     """Directly execute an approved action through the security gateway.
@@ -566,6 +599,9 @@ def execute_approval_endpoint(
     - Point A Output Firewall DLP inspection
     - Structured audit logging
     """
+    limited = _enforce_approval_rate_limit(request, "approval_execute")
+    if limited:
+        return limited
     token = payload.confirmation_token if payload else None
     user_id = payload.user_id if payload else None
 

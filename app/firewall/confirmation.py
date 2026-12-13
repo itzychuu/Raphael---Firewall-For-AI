@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from app.firewall.audit import log_audit_event
@@ -84,6 +84,18 @@ _CHALLENGE_STORE: Dict[str, ConfirmationChallenge] = {}
 _APPROVAL_STORE: Dict[str, ApprovalRecord] = {}
 _REVOKED_TOKENS: set[str] = set()
 _CHALLENGE_LOCK = threading.Lock()
+_time_provider: Callable[[], float] = time.time
+
+
+def _now() -> float:
+    return _time_provider()
+
+
+def set_time_provider(provider: Optional[Callable[[], float]] = None) -> None:
+    """Inject a custom clock provider for deterministic expiration testing."""
+    global _time_provider
+    with _CHALLENGE_LOCK:
+        _time_provider = provider or time.time
 
 
 def canonical_action_id(action: str, parameters: Optional[Dict[str, Any]] = None) -> str:
@@ -145,13 +157,17 @@ def _verify_token_signature(
     user_id: Optional[str],
     expires_at: float,
 ) -> bool:
-    """Verify HMAC signature in constant time using hmac.compare_digest."""
+    """Verify HMAC signature in constant time using hmac.compare_digest. Fails closed on malformed tokens."""
+    if not token or not isinstance(token, str):
+        return False
     parts = token.split(".")
     if len(parts) != 3:
-        # Legacy/unsigned format check fallback
-        return True
+        return False
 
     version, raw_id, provided_sig = parts
+    if version != _CURRENT_KEY_VERSION or not raw_id or not provided_sig:
+        return False
+
     key = _get_signing_key(version).encode("utf-8")
     payload = f"{version}:{raw_id}:{action}:{session_id or ''}:{user_id or ''}:{int(expires_at)}"
     expected_sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
@@ -168,7 +184,7 @@ def create_confirmation_challenge(
     reason: Optional[str] = None,
 ) -> str:
     """Generate an unguessable, cryptographically bound confirmation challenge and pending approval."""
-    now = time.time()
+    now = _now()
     expires_at = now + ttl_seconds
     token = _generate_signed_token(action, session_id, user_id, expires_at)
     approval_id = str(uuid.uuid4())
@@ -253,6 +269,11 @@ def validate_and_consume_challenge(
                 from app.database.storage import storage
                 appr_data = storage.get_approval_by_token(token)
                 if appr_data:
+                    terminal_statuses = {
+                        ApprovalStatus.CONSUMED.value,
+                        ApprovalStatus.EXECUTED.value,
+                        ApprovalStatus.FAILED.value,
+                    }
                     challenge = ConfirmationChallenge(
                         token=token,
                         action=appr_data["tool_name"],
@@ -261,8 +282,8 @@ def validate_and_consume_challenge(
                         parameters=appr_data["parameters"],
                         created_at=appr_data["created_at"],
                         expires_at=appr_data["expires_at"],
-                        used=(appr_data["status"] == ApprovalStatus.CONSUMED.value),
-                        revoked=(appr_data["status"] == ApprovalStatus.REJECTED.value),
+                        used=(appr_data["status"] in terminal_statuses),
+                        revoked=(appr_data["status"] in (ApprovalStatus.REJECTED.value, ApprovalStatus.EXPIRED.value)),
                         approval_id=appr_data["approval_id"],
                     )
                     _CHALLENGE_STORE[token] = challenge
@@ -276,7 +297,7 @@ def validate_and_consume_challenge(
         if challenge.used or challenge.revoked:
             return False
 
-        now = time.time()
+        now = _now()
         # Check expiry
         if now > challenge.expires_at:
             if challenge.approval_id and challenge.approval_id in _APPROVAL_STORE:
@@ -292,34 +313,47 @@ def validate_and_consume_challenge(
             if not session_id or not secrets.compare_digest(challenge.session_id, session_id):
                 return False
 
-        # Enforce strict user_id binding if bound
-        if challenge.user_id and user_id:
-            if not secrets.compare_digest(challenge.user_id, user_id):
+        # Enforce strict user_id binding if bound (cannot be bypassed by omitting user_id)
+        if challenge.user_id:
+            if not user_id or not secrets.compare_digest(challenge.user_id, user_id):
                 return False
 
         # Check cryptographic signature
         if not _verify_token_signature(token, challenge.action, challenge.session_id, challenge.user_id, challenge.expires_at):
             return False
 
-        # Check parameters match if specified in challenge
+        # Check parameters match exactly if specified in challenge (reject extra/modified keys)
         if challenge.parameters:
-            if parameters is None:
+            if parameters is None or parameters != challenge.parameters:
                 return False
-            for k, v in challenge.parameters.items():
-                if parameters.get(k) != v:
-                    return False
 
-        # If linked to an approval, verify it is not REJECTED or EXPIRED
-        if challenge.approval_id and challenge.approval_id in _APPROVAL_STORE:
-            appr = _APPROVAL_STORE[challenge.approval_id]
-            if appr.status in (ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED):
-                return False
-            appr.status = ApprovalStatus.CONSUMED
-            try:
-                from app.database.storage import storage
-                storage.update_approval_status(challenge.approval_id, ApprovalStatus.CONSUMED.value)
-            except Exception:
-                pass
+        # If linked to an approval, verify it is not REJECTED, EXPIRED, EXECUTED, CONSUMED, or FAILED
+        if challenge.approval_id:
+            appr = _APPROVAL_STORE.get(challenge.approval_id)
+            if not appr:
+                try:
+                    from app.database.storage import storage
+                    data = storage.get_approval(challenge.approval_id)
+                    if data:
+                        appr = ApprovalRecord(**data)
+                        _APPROVAL_STORE[challenge.approval_id] = appr
+                except Exception:
+                    pass
+            if appr:
+                if appr.status in (
+                    ApprovalStatus.REJECTED,
+                    ApprovalStatus.EXPIRED,
+                    ApprovalStatus.CONSUMED,
+                    ApprovalStatus.EXECUTED,
+                    ApprovalStatus.FAILED,
+                ):
+                    return False
+                appr.status = ApprovalStatus.CONSUMED
+                try:
+                    from app.database.storage import storage
+                    storage.update_approval_status(challenge.approval_id, ApprovalStatus.CONSUMED.value, resolved_at=now)
+                except Exception:
+                    pass
 
         # Mark as consumed atomically
         challenge.used = True
@@ -351,7 +385,7 @@ def approve_action(
 
     Returns (success, confirmation_token, error_message).
     """
-    now = time.time()
+    now = _now()
     with _CHALLENGE_LOCK:
         appr = _APPROVAL_STORE.get(approval_id)
         if not appr:
@@ -468,7 +502,7 @@ def reject_action(
     resolution_reason: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Explicitly reject a pending confirmation challenge, revoking the associated token immediately."""
-    now = time.time()
+    now = _now()
     with _CHALLENGE_LOCK:
         appr = _APPROVAL_STORE.get(approval_id)
         if not appr:
@@ -558,7 +592,7 @@ def execute_approved_action(
 
     Returns (success, result_dict, error_message, http_status_code).
     """
-    now = time.time()
+    now = _now()
     with _CHALLENGE_LOCK:
         appr = _APPROVAL_STORE.get(approval_id)
         if not appr:
@@ -605,20 +639,72 @@ def execute_approved_action(
                 pass
             return False, {}, "Approval request has expired", 400
 
-        # Validate confirmation_token if provided
-        if confirmation_token:
-            if not secrets.compare_digest(confirmation_token.strip(), appr.token.strip()):
+        # Validate confirmation_token is provided, not revoked, matches approval, and has valid signature
+        if not confirmation_token or not confirmation_token.strip():
+            log_audit_event(
+                event_type=AuditEventType.SECURITY_ERROR,
+                policy_decision=Decision.BLOCK,
+                outcome="missing_confirmation_token_on_execute",
+                risk_score=75,
+                correlation_id=appr.session_id,
+                tool_name=appr.tool_name,
+            )
+            return False, {}, "Confirmation token is required to execute an approved action", 400
+
+        if confirmation_token.strip() in _REVOKED_TOKENS or appr.token in _REVOKED_TOKENS:
+            return False, {}, "Confirmation token has been revoked", 400
+
+        if not secrets.compare_digest(confirmation_token.strip(), appr.token.strip()):
+            log_audit_event(
+                event_type=AuditEventType.SECURITY_ERROR,
+                policy_decision=Decision.BLOCK,
+                outcome="invalid_confirmation_token_on_execute",
+                risk_score=75,
+                correlation_id=appr.session_id,
+                tool_name=appr.tool_name,
+            )
+            return False, {}, "Invalid confirmation token for this approval", 400
+
+        if not _verify_token_signature(appr.token, appr.tool_name, appr.session_id, appr.user_id, appr.expires_at):
+            log_audit_event(
+                event_type=AuditEventType.SECURITY_ERROR,
+                policy_decision=Decision.BLOCK,
+                outcome="invalid_token_signature_on_execute",
+                risk_score=80,
+                correlation_id=appr.session_id,
+                tool_name=appr.tool_name,
+            )
+            return False, {}, "Invalid confirmation token signature", 400
+
+        # Enforce user_id binding if provided or bound
+        if appr.user_id and user_id:
+            if not secrets.compare_digest(appr.user_id, user_id):
                 log_audit_event(
                     event_type=AuditEventType.SECURITY_ERROR,
                     policy_decision=Decision.BLOCK,
-                    outcome="invalid_confirmation_token_on_execute",
-                    risk_score=75,
+                    outcome="user_mismatch_on_execute",
+                    risk_score=80,
                     correlation_id=appr.session_id,
+                    user_id=user_id,
                     tool_name=appr.tool_name,
                 )
-                return False, {}, "Invalid confirmation token for this approval", 400
+                return False, {}, "Approval is bound to a different user identity", 403
 
-        # Atomic single-use transition
+        # Atomic single-use transition (in-memory + conditional DB update before execution)
+        try:
+            from app.database.storage import storage
+            if storage.get_approval(approval_id) is not None:
+                transitioned = storage.transition_approval_status(
+                    approval_id=approval_id,
+                    expected_status=ApprovalStatus.APPROVED.value,
+                    new_status=ApprovalStatus.CONSUMED.value,
+                    resolved_at=now,
+                )
+                if not transitioned:
+                    return False, {}, "Approval request has already been executed or modified", 409
+        except Exception as e:
+            logger.warning(f"Storage transition check warning for {approval_id}: {e}")
+
         if appr.token in _CHALLENGE_STORE:
             _CHALLENGE_STORE[appr.token].used = True
         appr.status = ApprovalStatus.EXECUTED
@@ -762,7 +848,7 @@ def execute_approved_action(
 
 def get_approval(approval_id: str) -> Optional[ApprovalRecord]:
     """Retrieve an approval record by ID, automatically evaluating expiration."""
-    now = time.time()
+    now = _now()
     with _CHALLENGE_LOCK:
         appr = _APPROVAL_STORE.get(approval_id)
         if not appr:
@@ -801,7 +887,7 @@ def get_approval(approval_id: str) -> Optional[ApprovalRecord]:
 
 def list_pending_approvals(session_id: Optional[str] = None) -> List[ApprovalRecord]:
     """List all active pending approvals (filtering out expired ones)."""
-    now = time.time()
+    now = _now()
     results = []
     with _CHALLENGE_LOCK:
         for appr in _APPROVAL_STORE.values():
@@ -846,6 +932,11 @@ def get_challenge_info(token: str) -> Optional[ConfirmationChallenge]:
                 from app.database.storage import storage
                 data = storage.get_approval_by_token(token)
                 if data:
+                    terminal_statuses = {
+                        ApprovalStatus.CONSUMED.value,
+                        ApprovalStatus.EXECUTED.value,
+                        ApprovalStatus.FAILED.value,
+                    }
                     challenge = ConfirmationChallenge(
                         token=token,
                         action=data["tool_name"],
@@ -854,8 +945,8 @@ def get_challenge_info(token: str) -> Optional[ConfirmationChallenge]:
                         parameters=data["parameters"],
                         created_at=data["created_at"],
                         expires_at=data["expires_at"],
-                        used=(data["status"] == ApprovalStatus.CONSUMED.value),
-                        revoked=(data["status"] == ApprovalStatus.REJECTED.value),
+                        used=(data["status"] in terminal_statuses),
+                        revoked=(data["status"] in (ApprovalStatus.REJECTED.value, ApprovalStatus.EXPIRED.value)),
                         approval_id=data["approval_id"],
                     )
                     _CHALLENGE_STORE[token] = challenge

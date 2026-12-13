@@ -457,6 +457,38 @@ class SecurityStorage:
             logger.error(f"Error updating approval {approval_id}: {e}")
             return False
 
+    def transition_approval_status(
+        self,
+        approval_id: str,
+        expected_status: str,
+        new_status: str,
+        resolved_by: Optional[str] = None,
+        resolution_reason: Optional[str] = None,
+        resolved_at: Optional[float] = None,
+    ) -> bool:
+        """Atomically transition an approval record only if its current status matches expected_status."""
+        if self._is_closed:
+            return False
+        try:
+            now = resolved_at or time.time()
+            with self._lock, self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    UPDATE approvals
+                    SET status = ?, resolved_by = COALESCE(?, resolved_by),
+                        resolution_reason = COALESCE(?, resolution_reason),
+                        resolved_at = ?
+                    WHERE approval_id = ? AND status = ?;
+                    """,
+                    (new_status, resolved_by, resolution_reason, now, approval_id, expected_status),
+                )
+                conn.commit()
+                return cursor.rowcount == 1
+        except Exception as e:
+            logger.error(f"Error transitioning approval {approval_id}: {e}")
+            return False
+
     def list_pending_approvals(self, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if self._is_closed:
             return []

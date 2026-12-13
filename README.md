@@ -272,6 +272,9 @@ Explicitly approves a pending action challenge. Emits a cryptographically signed
 ### 9. `POST /approvals/{approval_id}/reject`
 Explicitly rejects a pending action challenge, revokes the associated token immediately, transitions status to `REJECTED`, and records an `approval_rejected` audit event.
 
+### 10. `POST /approvals/{approval_id}/execute`
+Deterministically executes an `APPROVED` action through the security gateway, enforcing mandatory `confirmation_token` verification, atomic single-use consumption, pre-execution permission/schema/policy checks, mock-only execution, and Point A DLP inspection.
+
 ---
 
 ## 9. Priority 1 Security Configuration & Environment Variables
