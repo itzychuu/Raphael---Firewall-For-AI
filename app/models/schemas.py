@@ -200,6 +200,19 @@ class ChatRequest(BaseModel):
     confirmed_actions: Optional[List[str]] = Field(default_factory=list)
     confirmation_token: Optional[str] = None
     correlation_id: Optional[str] = None
+    model: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("model")
+    @classmethod
+    def validate_model_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if not re.match(r"^[a-zA-Z0-9._:/-]+$", cleaned):
+            raise ValueError("Invalid model name format")
+        return cleaned
 
 
 class ChatResponse(BaseModel):

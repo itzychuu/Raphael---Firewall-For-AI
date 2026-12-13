@@ -9,9 +9,9 @@ import requests
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
-from app.agent.agent import OLLAMA_URL, run_agent_loop
+from app.agent.agent import MODEL as DEFAULT_MODEL, OLLAMA_URL, run_agent_loop
 from app.config import load_settings, validate_startup_config
 from app.database.storage import storage
 from app.security.auth import authenticate_request, require_permission
@@ -408,6 +408,7 @@ def chat_endpoint(payload: ChatRequest, request: Request):
             correlation_id=corr_id,
             approved_action=approved_action,
             approved_parameters=approved_parameters,
+            model=payload.model,
         )
     except Exception as exc:
         logger.error(f"Error during agent execution: {exc}")
@@ -757,3 +758,48 @@ def get_admin_audit_events(request: Request, limit: int = 50):
         "count": len(events),
         "events": [e.model_dump() for e in events],
     }
+
+
+@app.get("/models")
+def list_local_models(request: Request):
+    """Discover locally installed Ollama models so the UI can switch between them."""
+    identity = authenticate_request(request)
+    require_permission(identity, "chat:execute")
+    ollama_base = OLLAMA_URL.replace("/api/chat", "")
+    try:
+        resp = requests.get(f"{ollama_base}/api/tags", timeout=2.5)
+        resp.raise_for_status()
+        data = resp.json()
+        models = []
+        for m in data.get("models", []):
+            details = m.get("details") or {}
+            models.append({
+                "name": m.get("name"),
+                "size_bytes": m.get("size", 0),
+                "family": details.get("family"),
+                "parameter_size": details.get("parameter_size"),
+                "quantization_level": details.get("quantization_level"),
+            })
+        return {
+            "ollama_status": "ready",
+            "default_model": DEFAULT_MODEL,
+            "count": len(models),
+            "models": models,
+        }
+    except Exception:
+        return {
+            "ollama_status": "unreachable",
+            "default_model": DEFAULT_MODEL,
+            "count": 0,
+            "models": [],
+        }
+
+
+@app.get("/", response_class=HTMLResponse)
+def serve_workbench_ui():
+    """Serve the local RAPHAEL Security Workbench UI."""
+    ui_path = os.path.join(os.path.dirname(__file__), "static", "index.html")
+    if not os.path.exists(ui_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="UI not found")
+    with open(ui_path, "r", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())

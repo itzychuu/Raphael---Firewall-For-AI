@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -68,13 +69,18 @@ CRITICAL RULES:
 DEFAULT_OLLAMA_TIMEOUT = int(os.getenv("RAPHAEL_OLLAMA_TIMEOUT", "120"))
 
 
-def call_llm_messages(messages: List[Dict[str, str]], timeout: int = DEFAULT_OLLAMA_TIMEOUT) -> str:
+def call_llm_messages(
+    messages: List[Dict[str, str]],
+    timeout: int = DEFAULT_OLLAMA_TIMEOUT,
+    model: Optional[str] = None,
+) -> str:
     """Send conversation messages to the local Ollama instance."""
+    selected_model = model or MODEL
     try:
         response = requests.post(
             OLLAMA_URL,
             json={
-                "model": MODEL,
+                "model": selected_model,
                 "messages": messages,
                 "stream": False,
             },
@@ -253,6 +259,7 @@ def run_agent_loop(
     correlation_id: Optional[str] = None,
     approved_action: Optional[str] = None,
     approved_parameters: Optional[Dict[str, Any]] = None,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Controlled agent execution loop integrating with the Central Tool Firewall."""
     context = security_context or SecurityContext()
@@ -298,7 +305,10 @@ def run_agent_loop(
         iteration_count += 1
 
         try:
-            response_text = llm_func(messages)
+            if model and "model" in inspect.signature(llm_func).parameters:
+                response_text = llm_func(messages, model=model)
+            else:
+                response_text = llm_func(messages)
         except Exception as e:
             logger.error(f"Agent failed to query LLM on iteration {iteration_count}: {e}")
             return {
