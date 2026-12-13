@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import os
 import re
 from typing import Any, Callable, Dict, List, Optional
 import uuid
@@ -26,8 +27,8 @@ from app.models.schemas import (
 
 logger = logging.getLogger("raphael.agent")
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL = "qwen3:4b-instruct"
+OLLAMA_URL = os.getenv("RAPHAEL_OLLAMA_URL", "http://localhost:11434/api/chat")
+MODEL = os.getenv("RAPHAEL_OLLAMA_MODEL", "qwen3:4b-instruct")
 
 DEFAULT_MAX_ITERATIONS = 5
 DEFAULT_MAX_TOOL_CALLS = 5

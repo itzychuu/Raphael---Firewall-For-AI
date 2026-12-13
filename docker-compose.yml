@@ -1,0 +1,18 @@
+services:
+  raphael:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      RAPHAEL_ENV: ${RAPHAEL_ENV:-production}
+      RAPHAEL_AUTH_MODE: ${RAPHAEL_AUTH_MODE:-jwt}
+      RAPHAEL_DB_PATH: /app/data/raphael.db
+      RAPHAEL_OLLAMA_URL: ${RAPHAEL_OLLAMA_URL:-http://host.docker.internal:11434/api/chat}
+    volumes:
+      - raphael_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  raphael_data:

@@ -42,8 +42,10 @@ _CURRENT_KEY_VERSION = "v1"
 
 def _get_signing_key(version: str = _CURRENT_KEY_VERSION) -> str:
     env_secret = os.getenv("RAPHAEL_SECRET_KEY")
-    if env_secret:
+    if env_secret and env_secret.strip():
         return env_secret.strip()
+    if os.getenv("RAPHAEL_ENV", "development").strip().lower() == "production":
+        raise RuntimeError("RAPHAEL_SECRET_KEY must be configured in production.")
     return _DEFAULT_DEV_SECRET
 
 

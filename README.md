@@ -275,14 +275,37 @@ Explicitly rejects a pending action challenge, revokes the associated token imme
 ### 10. `POST /approvals/{approval_id}/execute`
 Deterministically executes an `APPROVED` action through the security gateway, enforcing mandatory `confirmation_token` verification, atomic single-use consumption, pre-execution permission/schema/policy checks, mock-only execution, and Point A DLP inspection.
 
+### 11. `GET /health/live`, `GET /health/ready`, & `GET /admin/audit`
+- `/health/live` and `/health/ready`: Container liveness and SQLite readiness probes.
+- `/admin/audit`: Retrieves recent masked audit events (strictly restricted to `ADMIN` role).
+
 ---
 
-## 9. Priority 1 Security Configuration & Environment Variables
+## 9. Milestone 3: Authentication, RBAC, Secrets & Deployment
+
+- **JWT Authentication (`app/security/auth.py`)**: Set `RAPHAEL_AUTH_MODE=jwt` (enforced automatically when `RAPHAEL_ENV=production`) and supply `Authorization: Bearer <token>` signed with `RAPHAEL_JWT_SECRET`. `dev` fallback mode is disabled in `production`.
+- **RBAC (`app/security/rbac.py`)**: Enforces `USER`, `OPERATOR`, and `ADMIN` roles across API endpoints and tool execution, blocking self-approval and request-body `user_id` impersonation.
+- **Secrets Configuration**: Copy [`.env.example`](file:///d:/RAPHAEL/.env.example) to `.env` and generate strong secrets (`>= 32` chars):
+  ```bash
+  python -c "import secrets; print(secrets.token_hex(32))"
+  ```
+- **Docker Deployment** (single-worker SQLite WAL volume + configurable Ollama URL):
+  ```bash
+  docker compose up --build
+  ```
+
+### Security Configuration & Environment Variables
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `RAPHAEL_DB_PATH` | `data/raphael.db` | File path for persistent SQLite database storing audit logs, session events, and approvals. |
-| `RAPHAEL_SECRET_KEY` | Auto-generated in memory | Secret key used to sign and verify HMAC-SHA256 confirmation tokens (`v1.<id>.<sig>`). |
+| `RAPHAEL_ENV` | `development` | Runtime mode (`development` or `production`). |
+| `RAPHAEL_AUTH_MODE` | `dev` (`jwt` in prod) | Authentication mode (`dev` forbidden in `production`). |
+| `RAPHAEL_JWT_SECRET` | *Required in prod/jwt* | HS256 JWT signing secret (`>= 32` chars in production). |
+| `RAPHAEL_SECRET_KEY` | *Required in prod* | HMAC-SHA256 confirmation token signing key (`v1.<id>.<sig>`). |
+| `RAPHAEL_DB_PATH` | `data/raphael.db` | File path for persistent SQLite WAL database. |
+| `RAPHAEL_OLLAMA_URL` | `http://localhost:11434/api/chat` | Local or container-host Ollama endpoint. |
+| `RAPHAEL_MAX_REQUEST_BYTES` | `65536` | Maximum HTTP request payload size (returns HTTP `413`). |
+| `RAPHAEL_CORS_ORIGINS` | Dev localhost / empty in prod | Comma-separated allowed CORS origins. |
 | `RAPHAEL_RATE_LIMIT_ENABLED` | `true` | Toggle process-local sliding-window rate limiting. |
 | `RAPHAEL_RATE_LIMIT_REQUESTS_PER_MINUTE` | `60` | Ingress request rate limit per client/session (returns HTTP 429 with `Retry-After`). |
 | `RAPHAEL_RATE_LIMIT_TOOL_CALLS_PER_MINUTE` | `20` | Maximum tool invocations per session per minute. |
@@ -293,7 +316,7 @@ Deterministically executes an `APPROVED` action through the security gateway, en
 | `RAPHAEL_RESEARCH_TOKEN` | *Unset (disabled)* | Required bearer token for accessing research telemetry via `/behavior/session/{session_id}`. |
 
 > [!NOTE]
-> **Single-Process Scope**: The SQLite database and rate limiter operate locally within a single process. In distributed production environments with multiple application workers, rate limiting requires a centralized store (e.g. Redis) and distributed database (PostgreSQL) with mutual TLS.
+> **Single-Process Scope**: The SQLite database and rate limiter operate locally within a single process (`--workers 1`). In distributed production environments with multiple application workers, rate limiting requires a centralized store (e.g. Redis) and distributed database (PostgreSQL) with mutual TLS.
 
 ---
 
@@ -302,7 +325,7 @@ Deterministically executes an `APPROVED` action through the security gateway, en
 The test suite runs entirely offline without requiring a live Ollama server:
 
 ```powershell
-# Run all 158 offline unit and integration tests across Phases 1-6 & Priority 1
+# Run all 194 offline unit, integration, and security regression tests
 .\.venv\Scripts\pytest.exe -v --ignore=tests/test_agent.py
 ```
 

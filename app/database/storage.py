@@ -27,6 +27,7 @@ class SecurityStorage:
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
@@ -39,6 +40,19 @@ class SecurityStorage:
 
             with self._lock, self._get_connection() as conn:
                 cursor = conn.cursor()
+
+                # Schema Version Tracking Table
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_version (
+                        version INTEGER PRIMARY KEY,
+                        applied_at TEXT NOT NULL
+                    );
+                    """
+                )
+                cursor.execute(
+                    "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (1, datetime('now'));"
+                )
 
                 # Audit Events Table
                 cursor.execute(

@@ -41,6 +41,8 @@ class AuditEventType(str, Enum):
     APPROVAL_REJECTED = "approval_rejected"
     APPROVAL_EXPIRED = "approval_expired"
     RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
+    AUTH_FAILURE = "auth_failure"
+    AUTHZ_FAILURE = "authz_failure"
 
 
 class SecurityContext(BaseModel):

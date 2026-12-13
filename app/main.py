@@ -8,10 +8,14 @@ import secrets
 import requests
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.agent.agent import OLLAMA_URL, run_agent_loop
+from app.config import load_settings, validate_startup_config
 from app.database.storage import storage
+from app.security.auth import authenticate_request, require_permission
+from app.security.rbac import Role
 from app.firewall.audit import get_audit_events, log_audit_event, mask_sensitive_data
 from app.firewall.behavior_models import BehavioralEvent, BehavioralEventType
 from app.firewall.confirmation import (
@@ -56,6 +60,8 @@ logger = logging.getLogger("raphael.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Validate startup configuration (fails securely in production if secrets/auth are missing)
+    validate_startup_config()
     # Safe startup: prune stale expired approvals
     try:
         storage.prune_expired_records()
@@ -75,6 +81,48 @@ app = FastAPI(
     version="0.5.0",
     lifespan=lifespan,
 )
+
+_initial_settings = load_settings()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_initial_settings.cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type", "X-RAPHAEL-RESEARCH-TOKEN"],
+)
+
+
+@app.middleware("http")
+async def security_headers_and_size_limit_middleware(request: Request, call_next):
+    cfg = load_settings()
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > cfg.max_request_bytes:
+                return JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"status": "error", "error": "Request payload exceeds maximum permitted size."},
+                )
+        except ValueError:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"status": "error", "error": "Invalid Content-Length header."},
+            )
+
+    body = await request.body()
+    if len(body) > cfg.max_request_bytes:
+        return JSONResponse(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            content={"status": "error", "error": "Request payload exceeds maximum permitted size."},
+        )
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-XSS-Protection"] = "0"
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -137,14 +185,32 @@ def health_check():
     return HealthResponse(
         status=overall_status,
         service="RAPHAEL Security Gateway",
-        version="0.3.0",
+        version="0.5.0",
         dependencies=dependencies,
     )
+
+
+@app.get("/health/live")
+def liveness_check():
+    """Kubernetes/container liveness probe."""
+    return {"status": "alive", "service": "RAPHAEL Security Gateway"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    """Readiness probe verifying storage accessibility without exposing internal errors."""
+    try:
+        storage.list_pending_approvals()
+        return {"status": "ready", "database": "ok"}
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
 
 
 @app.post("/inspect", response_model=InspectResponse)
 def inspect_endpoint(payload: InspectRequest, request: Request):
     """Inspect input for prompt injection and security risks without invoking LLM or tools."""
+    identity = authenticate_request(request)
+    require_permission(identity, "inspect:input")
     client_ip = request.client.host if request.client else "127.0.0.1"
     rate_res = rate_limiter.check_request_rate(client_ip)
     if not rate_res.allowed:
@@ -183,6 +249,8 @@ def chat_endpoint(payload: ChatRequest, request: Request):
     4. Structured auditing and safe response generation.
     """
     corr_id = payload.correlation_id or str(uuid.uuid4())
+    identity = authenticate_request(request)
+    require_permission(identity, "chat:execute", correlation_id=corr_id)
     client_ip = request.client.host if request.client else "127.0.0.1"
     rate_key = f"{client_ip}:{corr_id}"
 
@@ -263,7 +331,7 @@ def chat_endpoint(payload: ChatRequest, request: Request):
             action=challenge.action,
             session_id=corr_id,
             parameters=challenge.parameters,
-            user_id="default_user",
+            user_id=identity.user_id,
         ):
             approved_action = challenge.action
             approved_parameters = dict(challenge.parameters)
@@ -325,6 +393,9 @@ def chat_endpoint(payload: ChatRequest, request: Request):
         )
 
     security_context = SecurityContext(
+        user_id=identity.user_id,
+        role=identity.role.value.lower(),
+        permissions=list(identity.permissions),
         confirmed_actions=verified_confirmations,
         confirmed_disclosures=verified_disclosures,
     )
@@ -420,14 +491,16 @@ def get_session_behavior(session_id: str, request: Request):
 
 
 @app.post("/inspect-output", response_model=OutputInspectResponse)
-def inspect_output_endpoint(payload: OutputInspectRequest):
+def inspect_output_endpoint(payload: OutputInspectRequest, request: Request):
     """Inspect text content for sensitive data and evaluate disclosure policy.
     Public endpoint strictly enforces destination='api_client'; client-controlled destinations are ignored.
     This endpoint operates strictly as an unprivileged, stateless detector without provenance or authorization grants.
     """
+    identity = authenticate_request(request)
+    require_permission(identity, "inspect:output")
     result = inspect_output(
         content=payload.content,
-        security_context=SecurityContext(),  # Strictly unprivileged default context
+        security_context=SecurityContext(user_id=identity.user_id, role=identity.role.value.lower()),  # Strictly unprivileged disclosure context
         destination="api_client",             # Strictly public client destination
         provenance=None,                      # Client-supplied provenance is untrusted
     )
@@ -468,6 +541,8 @@ def _enforce_approval_rate_limit(request: Request, action_name: str) -> Optional
 @app.get("/approvals/pending", response_model=PendingApprovalsResponse)
 def get_pending_approvals(request: Request, session_id: Optional[str] = None):
     """List all pending confirmation challenges awaiting human approval."""
+    identity = authenticate_request(request)
+    require_permission(identity, "approvals:read")
     limited = _enforce_approval_rate_limit(request, "approvals_list")
     if limited:
         return limited
@@ -500,6 +575,8 @@ def get_pending_approvals(request: Request, session_id: Optional[str] = None):
 @app.get("/approvals/{approval_id}", response_model=ApprovalRecordResponse)
 def get_approval_endpoint(approval_id: str, request: Request):
     """Retrieve details and status for a specific approval challenge."""
+    identity = authenticate_request(request)
+    require_permission(identity, "approvals:read")
     limited = _enforce_approval_rate_limit(request, "approval_get")
     if limited:
         return limited
@@ -532,13 +609,31 @@ def get_approval_endpoint(approval_id: str, request: Request):
 @app.post("/approvals/{approval_id}/approve", response_model=ApprovalDecisionResponse)
 def approve_endpoint(approval_id: str, request: Request, payload: Optional[ApprovalDecisionRequest] = None):
     """Explicitly grant human approval for a pending action."""
+    identity = authenticate_request(request)
+    require_permission(identity, "approvals:approve")
     limited = _enforce_approval_rate_limit(request, "approval_approve")
     if limited:
         return limited
+    existing = get_approval(approval_id)
+    if existing and existing.user_id and existing.user_id == identity.user_id and identity.role != Role.ADMIN and not identity.is_dev_fallback:
+        log_audit_event(
+            event_type=AuditEventType.AUTHZ_FAILURE,
+            policy_decision=Decision.BLOCK,
+            outcome="self_approval_denied",
+            risk_score=75,
+            correlation_id=existing.session_id,
+            user_id=identity.user_id,
+            tool_name=existing.tool_name,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Users/operators cannot approve their own restricted actions.",
+        )
     resolution_reason = payload.resolution_reason if payload else "Human approved"
+    resolved_by = "security_officer" if identity.is_dev_fallback else identity.user_id
     success, token, err_msg = approve_action(
         approval_id=approval_id,
-        resolved_by="security_officer",
+        resolved_by=resolved_by,
         resolution_reason=resolution_reason,
     )
     if not success:
@@ -558,13 +653,16 @@ def approve_endpoint(approval_id: str, request: Request, payload: Optional[Appro
 @app.post("/approvals/{approval_id}/reject", response_model=ApprovalDecisionResponse)
 def reject_endpoint(approval_id: str, request: Request, payload: Optional[ApprovalDecisionRequest] = None):
     """Explicitly reject a pending action, revoking its token immediately."""
+    identity = authenticate_request(request)
+    require_permission(identity, "approvals:reject")
     limited = _enforce_approval_rate_limit(request, "approval_reject")
     if limited:
         return limited
     resolution_reason = payload.resolution_reason if payload else "Human rejected"
+    resolved_by = "security_officer" if identity.is_dev_fallback else identity.user_id
     success, err_msg = reject_action(
         approval_id=approval_id,
-        resolved_by="security_officer",
+        resolved_by=resolved_by,
         resolution_reason=resolution_reason,
     )
     if not success:
@@ -599,16 +697,36 @@ def execute_approval_endpoint(
     - Point A Output Firewall DLP inspection
     - Structured audit logging
     """
+    identity = authenticate_request(request)
+    require_permission(identity, "approvals:execute")
     limited = _enforce_approval_rate_limit(request, "approval_execute")
     if limited:
         return limited
     token = payload.confirmation_token if payload else None
-    user_id = payload.user_id if payload else None
+    requested_user_id = payload.user_id if payload else None
+
+    if not identity.is_dev_fallback:
+        if requested_user_id and requested_user_id != identity.user_id:
+            log_audit_event(
+                event_type=AuditEventType.AUTHZ_FAILURE,
+                policy_decision=Decision.BLOCK,
+                outcome="user_impersonation_blocked",
+                risk_score=85,
+                user_id=identity.user_id,
+                details={"attempted_user_id": requested_user_id},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: cannot impersonate another user_id in request body.",
+            )
+        effective_user_id = identity.user_id
+    else:
+        effective_user_id = requested_user_id
 
     success, result_data, err_msg, status_code = execute_approved_action(
         approval_id=approval_id,
         confirmation_token=token,
-        user_id=user_id,
+        user_id=effective_user_id,
     )
 
     if not success:
@@ -627,3 +745,15 @@ def execute_approval_endpoint(
         risk=result_data.get("risk", 0),
         output_inspection=result_data.get("output_inspection"),
     )
+
+
+@app.get("/admin/audit")
+def get_admin_audit_events(request: Request, limit: int = 50):
+    """Retrieve recent masked audit events (strictly restricted to ADMIN role)."""
+    identity = authenticate_request(request)
+    require_permission(identity, "admin:manage")
+    events = get_audit_events(limit=min(max(1, limit), 200))
+    return {
+        "count": len(events),
+        "events": [e.model_dump() for e in events],
+    }
