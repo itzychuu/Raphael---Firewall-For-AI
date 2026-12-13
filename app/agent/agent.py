@@ -27,7 +27,7 @@ from app.models.schemas import (
 
 logger = logging.getLogger("raphael.agent")
 
-OLLAMA_URL = os.getenv("RAPHAEL_OLLAMA_URL", "http://localhost:11434/api/chat")
+OLLAMA_URL = os.getenv("RAPHAEL_OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 MODEL = os.getenv("RAPHAEL_OLLAMA_MODEL", "qwen3:4b-instruct")
 
 DEFAULT_MAX_ITERATIONS = 5
@@ -65,7 +65,10 @@ CRITICAL RULES:
 """
 
 
-def call_llm_messages(messages: List[Dict[str, str]], timeout: int = 30) -> str:
+DEFAULT_OLLAMA_TIMEOUT = int(os.getenv("RAPHAEL_OLLAMA_TIMEOUT", "120"))
+
+
+def call_llm_messages(messages: List[Dict[str, str]], timeout: int = DEFAULT_OLLAMA_TIMEOUT) -> str:
     """Send conversation messages to the local Ollama instance."""
     try:
         response = requests.post(

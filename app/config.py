@@ -15,7 +15,7 @@ class RaphaelSettings:
     jwt_ttl_seconds: int = 3600
     hmac_secret: str = ""
     db_path: str = os.path.join("data", "raphael.db")
-    ollama_url: str = "http://localhost:11434/api/chat"
+    ollama_url: str = "http://127.0.0.1:11434/api/chat"
     ollama_model: str = "qwen3:4b-instruct"
     max_request_bytes: int = 65536
     cors_origins: List[str] = field(default_factory=list)
@@ -44,7 +44,7 @@ def load_settings() -> RaphaelSettings:
         jwt_ttl_seconds=int(os.getenv("RAPHAEL_JWT_TTL_SECONDS", "3600")),
         hmac_secret=os.getenv("RAPHAEL_SECRET_KEY", "").strip(),
         db_path=os.getenv("RAPHAEL_DB_PATH", os.path.join("data", "raphael.db")).strip(),
-        ollama_url=os.getenv("RAPHAEL_OLLAMA_URL", "http://localhost:11434/api/chat").strip(),
+        ollama_url=os.getenv("RAPHAEL_OLLAMA_URL", "http://127.0.0.1:11434/api/chat").strip(),
         ollama_model=os.getenv("RAPHAEL_OLLAMA_MODEL", "qwen3:4b-instruct").strip(),
         max_request_bytes=int(os.getenv("RAPHAEL_MAX_REQUEST_BYTES", "65536")),
         cors_origins=cors_origins,

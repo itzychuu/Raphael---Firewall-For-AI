@@ -379,9 +379,34 @@ Generated evaluation artifacts:
 
 ---
 
-## 11. Security Limitations & Disclaimers
+## 11. Milestone 2 Advanced Attack Evaluation (52 Scenarios)
+
+An independent adversarial benchmark ([`evaluation/advanced_attacks/`](file:///d:/RAPHAEL/evaluation/advanced_attacks)) evaluates Indirect Injection, Multi-Turn Manipulation, Data Exfiltration, Obfuscation & Encoding, and Tool-Chain Manipulation across `development` (19), `validation` (16), `holdout` (10), and `benign_control` (7) splits:
+- **Full RAPHAEL Overall ($N=52$)**: Precision `1.0000`, Recall `0.9556`, F1 `0.9773`, FPR `0.0000`, Attack Prevention `91.11%` (vs. `62.22%` BRE Ablated), Unauthorized Disclosure `0.00%`, Benign Completion `100.0%`.
+- **Independent Holdout + Benign ($N=17$)**: Recall `1.0000`, F1 `1.0000`, Attack Prevention `80.00%`, Unauthorized Disclosure `0.00%`.
+
+---
+
+## 12. Repository Structure & Final Submission Reports
+
+- `app/`: FastAPI gateway (`main.py`), config (`config.py`), auth/RBAC (`security/`), agent (`agent/`), firewalls & BRE (`firewall/`), SQLite storage (`database/`), schemas (`models/`), mock tools (`tools/`).
+- `evaluation/` & `results/`: Phase 6 (114 scenarios) and Milestone 2 (52 scenarios) harnesses and artifacts.
+- `tests/`: 194 offline unit, integration, and security regression tests.
+- `reports/final_submission/`:
+  - [`RAPHAEL_Final_Project_Report.md`](file:///d:/RAPHAEL/reports/final_submission/RAPHAEL_Final_Project_Report.md)
+  - [`architecture_documentation.md`](file:///d:/RAPHAEL/reports/final_submission/architecture_documentation.md)
+  - [`system_workflow.md`](file:///d:/RAPHAEL/reports/final_submission/system_workflow.md)
+  - [`experimental_evaluation.md`](file:///d:/RAPHAEL/reports/final_submission/experimental_evaluation.md)
+  - [`security_validation_matrix.md`](file:///d:/RAPHAEL/reports/final_submission/security_validation_matrix.md)
+  - [`viva_preparation.md`](file:///d:/RAPHAEL/reports/final_submission/viva_preparation.md)
+  - [`presentation_material/presentation_outline.md`](file:///d:/RAPHAEL/reports/final_submission/presentation_material/presentation_outline.md)
+  - [`presentation_material/demo_script.md`](file:///d:/RAPHAEL/reports/final_submission/presentation_material/demo_script.md)
+
+---
+
+## 13. Security Limitations & Future Scope
 
 1. **Synthetic Scenarios vs. Real-World Attacks**: Synthetic scenarios evaluate defined threat categories. They cannot guarantee detection of all obfuscated, novel zero-day prompt injections.
 2. **Conservative Provenance Propagation**: Provenance tracking elevates sensitivity based on session history. Paraphrased narratives deriving from confidential provenance without exact regex matches require confirmation before release.
-3. **In-Memory Session & Challenge Storage**: Recipient permissions, confirmation challenge tokens, and session histories are simulated in memory for prototype research. Production deployment requires distributed key-value stores and enterprise IAM / OAuth2 token verification.
-4. **Research Prototype**: RAPHAEL is a research-oriented security gateway designed to study defense-in-depth and behavioral risk correlation for tool-enabled AI agents.
+3. **Single-Process Persistence & Rate Limiting**: SQLite WAL and the in-memory `RateLimiter` require `--workers 1`; multi-worker production deployment requires PostgreSQL + Redis and OIDC/JWKS identity integration.
+4. **Research Prototype**: RAPHAEL is a research-oriented security gateway designed to study defense-in-depth and behavioral risk correlation for tool-enabled AI agents. Future work includes semantic/ML injection classifiers and sandboxed enterprise connectors.
