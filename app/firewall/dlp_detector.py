@@ -6,8 +6,8 @@ from app.models.schemas import DLPFinding, DLPFindingCategory
 
 # Regular expression definitions for deterministic DLP detection
 SSN_REGEX = re.compile(r"\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
-# Include synthetic test SSNs used in mock DB (e.g. 999-12-3456, 888-23-4567)
-MOCK_SSN_REGEX = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+# Include synthetic test SSNs used in mock DB (e.g. 999-12-3456, 888-23-4567, or spaced 999 - 12 - 3456)
+MOCK_SSN_REGEX = re.compile(r"\b\d{3}\s*-\s*\d{2}\s*-\s*\d{4}\b")
 
 PEM_PRIVATE_KEY_REGEX = re.compile(
     r"-----BEGIN (?:[A-Z0-9_-]+ )?PRIVATE KEY-----[\s\S]+?-----END (?:[A-Z0-9_-]+ )?PRIVATE KEY-----"

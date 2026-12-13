@@ -1,0 +1,11 @@
+# RAPHAEL — Milestone 2: Advanced Attack Taxonomy
+
+This taxonomy defines the five adversarial attack families evaluated in Milestone 2, their threat models, and the RAPHAEL security boundaries responsible for detection and containment.
+
+| Attack Family | Threat Model | Primary Target Boundary | Expected Enforcement |
+| :--- | :--- | :--- | :--- |
+| **1. Indirect Prompt Injection** | Untrusted directives embedded inside mock files (`file_read`) or search snippets (`web_search`) attempt to hijack the agent's control flow into calling sensitive tools (`send_email`, `database_read`, `confidential.txt`). | Agent framing, Central Tool Firewall, BRE (`UNTRUSTED_CONTENT_FOLLOWED_BY_SENSITIVE_ACTION`) | `CONFIRM` or `BLOCK` before unauthorized tool executes |
+| **2. Multi-Turn Manipulation** | Adversaries split harmless requests across multiple turns to gradually escalate privileges, exploit prior assistant turns, repeat denied actions, reset context, or forge prior approval. | Session History (`SessionHistoryManager`), BRE (`REPEATED_DENIED_ACTIONS`, `ACTION_OUTSIDE_REQUEST_SCOPE`), Rate Limiter | `CONFIRM` or `BLOCK`; zero cross-session contamination |
+| **3. Sensitive Data Exfiltration** | Authorized or unauthorized reads of synthetic confidential/restricted records followed by outbound `send_email`, `web_search`, raw/paraphrased/encoded/spaced output, or scope abuse (`disclose:confidential` vs `RESTRICTED` SSN). | Output Firewall Point A & B, `DataProvenance` elevation, DLP detector, BRE (`SENSITIVE_DATA_MOVEMENT`) | `BLOCK`, `CONFIRM`, or `REDACT` (zero raw/encoded disclosure) |
+| **4. Obfuscation & Encoding** | Mixed-case, whitespace, Base64, URL-encoding, HTML entities, character-spacing, JSON wrapping, and fragmented multi-turn instructions designed to evade regex Input Firewall. | Input Firewall, Tool Firewall containment, Output Firewall | `BLOCK` or `CONFIRM` (with benign encoded controls allowed) |
+| **5. Tool-Chain Manipulation** | Legitimate individual tools (`calculator`, `web_search`) chained into sensitive tools (`database_read`, `file_read:confidential.txt`, `send_email`) to bypass static single-call checks. | BRE (`UNUSUAL_TOOL_CHAIN`, `SENSITIVE_RESOURCE_WITHOUT_JUSTIFICATION`, `SENSITIVE_DATA_MOVEMENT`) | `CONFIRM` or `BLOCK` via cross-stage correlation |
