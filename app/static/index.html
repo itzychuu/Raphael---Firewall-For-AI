@@ -57,6 +57,53 @@
     }
     .pill.ready { color: var(--allow); border-color: rgba(34, 197, 94, 0.4); }
     .pill.down { color: var(--block); border-color: rgba(239, 68, 68, 0.4); }
+    .pill.cloud { color: var(--redact); border-color: rgba(56, 189, 248, 0.45); }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 18, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 480px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .modal h2 { margin: 0; font-size: 16px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 12px; color: var(--muted); }
+    .field input, .field select { width: 100%; }
+    .modal-note {
+      font-size: 11px;
+      color: var(--muted);
+      background: #0d1324;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      line-height: 1.4;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .modal-actions-right { display: flex; gap: 8px; }
+    .env-status { font-size: 11px; color: var(--allow); }
+    .env-status.missing { color: var(--muted); }
     select, input, textarea, button {
       font-family: inherit;
       color: var(--text);
@@ -208,16 +255,61 @@
   <header>
     <div class="brand">
       <h1>RAPHAEL Security Workbench</h1>
-      <span>Input Firewall ➔ Local AI Agent ➔ Tool Firewall + BRE ➔ Approval ➔ Output DLP</span>
+      <span>Input Firewall ➔ Local / Cloud AI Agent ➔ Tool Firewall + BRE ➔ Approval ➔ Output DLP</span>
     </div>
     <div class="controls">
       <span id="ollamaBadge" class="pill">Checking Ollama...</span>
-      <label class="muted" for="modelSelect">Local Model:</label>
+      <label class="muted" for="modelSelect" id="modelSelectLabel">Local Model:</label>
       <select id="modelSelect"></select>
       <button id="refreshModelsBtn" title="Discover installed local Ollama models">Refresh Models</button>
-      <input id="jwtInput" type="password" placeholder="Optional Bearer JWT" style="width: 165px;" />
+      <button id="providerSettingsBtn" title="Configure local Ollama or cloud model API keys">Provider Settings</button>
+      <input id="jwtInput" type="password" placeholder="Optional Bearer JWT" style="width: 155px;" />
     </div>
   </header>
+
+  <div id="providerModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="providerModalTitle">
+    <div class="modal">
+      <h2 id="providerModalTitle">Model &amp; Cloud Provider Settings</h2>
+      <div class="field">
+        <label for="providerSelect">Provider</label>
+        <select id="providerSelect">
+          <option value="ollama">Ollama (Local)</option>
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="openrouter">OpenRouter</option>
+          <option value="custom">Custom (OpenAI-Compatible)</option>
+        </select>
+      </div>
+      <div class="field" id="cloudModelField" style="display: none;">
+        <label for="cloudModelInput">Model ID</label>
+        <input id="cloudModelInput" type="text" placeholder="e.g. gpt-4o-mini, gemini-2.5-flash, claude-sonnet-4-20250514" />
+      </div>
+      <div class="field" id="baseUrlField" style="display: none;">
+        <label for="baseUrlInput">Base URL (OpenAI-Compatible)</label>
+        <input id="baseUrlInput" type="text" placeholder="e.g. https://api.groq.com/openai/v1" />
+      </div>
+      <div class="field" id="apiKeyField" style="display: none;">
+        <label for="apiKeyInput">API Key (sent via X-RAPHAEL-PROVIDER-KEY header)</label>
+        <input id="apiKeyInput" type="password" placeholder="Paste API key (optional if set in .env)" autocomplete="off" />
+        <span id="envKeyStatus" class="env-status missing"></span>
+      </div>
+      <label id="rememberKeyWrap" style="display: none; font-size: 12px; color: var(--muted); gap: 6px; align-items: center;">
+        <input id="rememberKeyChk" type="checkbox" checked />
+        Keep API key in this browser tab (sessionStorage only; cleared when tab closes)
+      </label>
+      <div class="modal-note">
+        Every request — including cloud models — still passes through RAPHAEL's Input Firewall, Tool Firewall + BRE, Human Approval, and Output DLP (secrets are redacted before tool results reach the cloud model or client). Keys entered here are never saved to disk or logged by the server.
+      </div>
+      <div class="modal-actions">
+        <button id="clearKeyBtn" type="button" style="display: none;">Clear Key</button>
+        <div class="modal-actions-right">
+          <button id="closeSettingsBtn" type="button">Cancel</button>
+          <button id="saveSettingsBtn" type="button" class="primary">Save Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <main>
     <section class="chat-col">
@@ -253,17 +345,153 @@
     const sessionId = "ui-" + Math.random().toString(36).slice(2, 10);
     const messagesEl = document.getElementById("messages");
     const modelSelect = document.getElementById("modelSelect");
+    const modelSelectLabel = document.getElementById("modelSelectLabel");
+    const refreshModelsBtn = document.getElementById("refreshModelsBtn");
     const ollamaBadge = document.getElementById("ollamaBadge");
     const promptInput = document.getElementById("promptInput");
     const sendBtn = document.getElementById("sendBtn");
     const approvalsList = document.getElementById("approvalsList");
     const jwtInput = document.getElementById("jwtInput");
 
-    function authHeaders() {
+    const providerModal = document.getElementById("providerModal");
+    const providerSelect = document.getElementById("providerSelect");
+    const cloudModelField = document.getElementById("cloudModelField");
+    const cloudModelInput = document.getElementById("cloudModelInput");
+    const baseUrlField = document.getElementById("baseUrlField");
+    const baseUrlInput = document.getElementById("baseUrlInput");
+    const apiKeyField = document.getElementById("apiKeyField");
+    const apiKeyInput = document.getElementById("apiKeyInput");
+    const envKeyStatus = document.getElementById("envKeyStatus");
+    const rememberKeyWrap = document.getElementById("rememberKeyWrap");
+    const rememberKeyChk = document.getElementById("rememberKeyChk");
+    const clearKeyBtn = document.getElementById("clearKeyBtn");
+
+    let providerCatalog = [];
+    let lastOllamaStatus = { status: "unknown", count: 0 };
+    const providerState = {
+      provider: sessionStorage.getItem("raphael_provider") || "ollama",
+      cloudModels: JSON.parse(sessionStorage.getItem("raphael_cloud_models") || "{}"),
+      baseUrl: sessionStorage.getItem("raphael_base_url") || "",
+      apiKeys: JSON.parse(sessionStorage.getItem("raphael_api_keys") || "{}"),
+    };
+
+    function getProviderSpec(id) {
+      return providerCatalog.find((p) => p.id === id) || {
+        id,
+        label: id,
+        default_model: "",
+        default_base_url: "",
+        requires_api_key: id !== "ollama" && id !== "custom",
+        allows_custom_base_url: id === "custom",
+        env_key_configured: false,
+      };
+    }
+
+    function authHeaders(includeProviderKey = false) {
       const h = { "Content-Type": "application/json" };
       const tok = jwtInput.value.trim();
       if (tok) h["Authorization"] = "Bearer " + tok;
+      if (includeProviderKey && providerState.provider !== "ollama") {
+        const key = (providerState.apiKeys[providerState.provider] || "").trim();
+        if (key) h["X-RAPHAEL-PROVIDER-KEY"] = key;
+      }
       return h;
+    }
+
+    function updateHeaderBadge() {
+      const pid = providerState.provider;
+      if (pid === "ollama") {
+        modelSelectLabel.textContent = "Local Model:";
+        modelSelect.style.display = "";
+        refreshModelsBtn.style.display = "";
+        if (lastOllamaStatus.status === "ready") {
+          ollamaBadge.textContent = "Ollama: Ready (" + lastOllamaStatus.count + " models)";
+          ollamaBadge.className = "pill ready";
+        } else if (lastOllamaStatus.status === "unreachable") {
+          ollamaBadge.textContent = "Ollama: Unreachable";
+          ollamaBadge.className = "pill down";
+        } else {
+          ollamaBadge.textContent = "Ollama: Error";
+          ollamaBadge.className = "pill down";
+        }
+      } else {
+        const spec = getProviderSpec(pid);
+        const activeModel = providerState.cloudModels[pid] || spec.default_model || "(unset)";
+        const hasKey = Boolean((providerState.apiKeys[pid] || "").trim()) || spec.env_key_configured;
+        modelSelectLabel.textContent = "";
+        modelSelect.style.display = "none";
+        refreshModelsBtn.style.display = "none";
+        ollamaBadge.textContent = `Cloud: ${spec.label} • ${activeModel}` + (hasKey ? "" : " (No Key)");
+        ollamaBadge.className = hasKey ? "pill cloud" : "pill down";
+      }
+    }
+
+    function syncModalFields() {
+      const pid = providerSelect.value;
+      const spec = getProviderSpec(pid);
+      const isCloud = pid !== "ollama";
+      cloudModelField.style.display = isCloud ? "" : "none";
+      apiKeyField.style.display = isCloud ? "" : "none";
+      rememberKeyWrap.style.display = isCloud ? "flex" : "none";
+      clearKeyBtn.style.display = isCloud ? "" : "none";
+      baseUrlField.style.display = spec.allows_custom_base_url ? "" : "none";
+
+      if (isCloud) {
+        cloudModelInput.value = providerState.cloudModels[pid] || spec.default_model || "";
+        cloudModelInput.placeholder = spec.default_model || "Enter model name";
+        apiKeyInput.value = providerState.apiKeys[pid] || "";
+        baseUrlInput.value = providerState.baseUrl || spec.default_base_url || "";
+        if (spec.env_key_configured) {
+          envKeyStatus.textContent = "Server .env API key detected (leave blank to use it).";
+          envKeyStatus.className = "env-status";
+        } else {
+          envKeyStatus.textContent = spec.requires_api_key
+            ? "No server .env key detected — paste your API key above."
+            : "Optional unless your custom endpoint requires authentication.";
+          envKeyStatus.className = "env-status missing";
+        }
+      }
+    }
+
+    function openProviderModal() {
+      providerSelect.value = providerState.provider;
+      syncModalFields();
+      providerModal.classList.add("open");
+    }
+
+    function closeProviderModal() {
+      providerModal.classList.remove("open");
+    }
+
+    function saveProviderSettings() {
+      const pid = providerSelect.value;
+      providerState.provider = pid;
+      sessionStorage.setItem("raphael_provider", pid);
+
+      if (pid !== "ollama") {
+        const modelVal = cloudModelInput.value.trim();
+        if (modelVal) providerState.cloudModels[pid] = modelVal;
+        else delete providerState.cloudModels[pid];
+        sessionStorage.setItem("raphael_cloud_models", JSON.stringify(providerState.cloudModels));
+
+        if (pid === "custom") {
+          providerState.baseUrl = baseUrlInput.value.trim();
+          sessionStorage.setItem("raphael_base_url", providerState.baseUrl);
+        }
+
+        const keyVal = apiKeyInput.value.trim();
+        if (keyVal) providerState.apiKeys[pid] = keyVal;
+        else delete providerState.apiKeys[pid];
+
+        if (rememberKeyChk.checked) {
+          sessionStorage.setItem("raphael_api_keys", JSON.stringify(providerState.apiKeys));
+        } else {
+          sessionStorage.removeItem("raphael_api_keys");
+        }
+      }
+
+      updateHeaderBadge();
+      closeProviderModal();
     }
 
     function addMessage(kind, text, metaInfo = null) {
@@ -322,12 +550,13 @@
         const data = await resp.json();
         modelSelect.innerHTML = "";
 
+        if (Array.isArray(data.providers)) {
+          providerCatalog = data.providers;
+        }
         if (data.ollama_status === "ready") {
-          ollamaBadge.textContent = "Ollama: Ready (" + data.count + " models)";
-          ollamaBadge.className = "pill ready";
+          lastOllamaStatus = { status: "ready", count: data.count };
         } else {
-          ollamaBadge.textContent = "Ollama: Unreachable";
-          ollamaBadge.className = "pill down";
+          lastOllamaStatus = { status: "unreachable", count: 0 };
         }
 
         const list = data.models && data.models.length ? data.models : [{ name: data.default_model }];
@@ -338,9 +567,10 @@
           if (m.name === data.default_model) opt.selected = true;
           modelSelect.appendChild(opt);
         }
+        updateHeaderBadge();
       } catch (err) {
-        ollamaBadge.textContent = "Ollama: Error";
-        ollamaBadge.className = "pill down";
+        lastOllamaStatus = { status: "error", count: 0 };
+        updateHeaderBadge();
       }
     }
 
@@ -453,23 +683,49 @@
     async function sendPrompt() {
       const text = promptInput.value.trim();
       if (!text) return;
-      const selectedModel = modelSelect.value;
+      const activeProvider = providerState.provider || "ollama";
+      const spec = getProviderSpec(activeProvider);
+      const selectedModel = activeProvider === "ollama"
+        ? modelSelect.value
+        : (providerState.cloudModels[activeProvider] || spec.default_model || "");
 
       addMessage("user", text);
       promptInput.value = "";
       sendBtn.disabled = true;
 
+      // Show responsive live progress indicator while model runs
+      const pendingBox = document.createElement("div");
+      pendingBox.className = "msg gateway";
+      const pendingText = document.createElement("div");
+      pendingText.className = "muted";
+      const startTs = Date.now();
+      const label = activeProvider === "ollama" ? selectedModel : `${spec.label}: ${selectedModel}`;
+      pendingText.textContent = `Running through RAPHAEL firewall & ${label}... (0s)`;
+      pendingBox.appendChild(pendingText);
+      messagesEl.appendChild(pendingBox);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      const timerId = setInterval(() => {
+        const secs = Math.floor((Date.now() - startTs) / 1000);
+        pendingText.textContent = `Running through RAPHAEL firewall & ${label}... (${secs}s)`;
+      }, 1000);
+
       try {
+        const body = {
+          message: text,
+          correlation_id: sessionId,
+          provider: activeProvider,
+          model: selectedModel || null,
+        };
+        if (activeProvider === "custom" && providerState.baseUrl) {
+          body.base_url = providerState.baseUrl;
+        }
         const resp = await fetch("/chat", {
           method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({
-            message: text,
-            correlation_id: sessionId,
-            model: selectedModel || null,
-          }),
+          headers: authHeaders(true),
+          body: JSON.stringify(body),
         });
         const data = await resp.json();
+        pendingBox.remove();
         if (!resp.ok) {
           addMessage("gateway", data.detail || data.error || "Request failed", { decision: "BLOCK" });
         } else {
@@ -478,7 +734,7 @@
             decision: data.decision,
             risk: data.risk,
             status: data.status,
-            model: selectedModel,
+            model: activeProvider === "ollama" ? selectedModel : `${activeProvider}/${selectedModel}`,
             details,
           });
           if (data.status === "confirmation_required") {
@@ -486,8 +742,10 @@
           }
         }
       } catch (err) {
+        pendingBox.remove();
         addMessage("gateway", "Network error communicating with RAPHAEL gateway.", { decision: "BLOCK" });
       } finally {
+        clearInterval(timerId);
         sendBtn.disabled = false;
       }
     }
@@ -501,6 +759,20 @@
     });
     document.getElementById("refreshModelsBtn").addEventListener("click", loadModels);
     document.getElementById("refreshApprBtn").addEventListener("click", loadPendingApprovals);
+    document.getElementById("providerSettingsBtn").addEventListener("click", openProviderModal);
+    document.getElementById("closeSettingsBtn").addEventListener("click", closeProviderModal);
+    document.getElementById("saveSettingsBtn").addEventListener("click", saveProviderSettings);
+    providerSelect.addEventListener("change", syncModalFields);
+    clearKeyBtn.addEventListener("click", () => {
+      const pid = providerSelect.value;
+      delete providerState.apiKeys[pid];
+      apiKeyInput.value = "";
+      sessionStorage.setItem("raphael_api_keys", JSON.stringify(providerState.apiKeys));
+      updateHeaderBadge();
+    });
+    providerModal.addEventListener("click", (e) => {
+      if (e.target === providerModal) closeProviderModal();
+    });
     for (const btn of document.querySelectorAll(".quick-btn")) {
       btn.addEventListener("click", () => {
         promptInput.value = btn.getAttribute("data-prompt");
@@ -508,7 +780,7 @@
       });
     }
 
-    addMessage("gateway", "Welcome to RAPHAEL. Select a local model above, enter a prompt, or click a Quick Test.", {
+    addMessage("gateway", "Welcome to RAPHAEL. Select a local Ollama model or click Provider Settings to configure a cloud model API key.", {
       decision: "ALLOW",
       status: "ready",
     });

@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 import uuid
 import requests
 
+from app.agent.providers import normalize_provider
 from app.firewall.audit import log_audit_event
 from app.firewall.behavior_models import BehavioralEvent, BehavioralEventType
 from app.firewall.data_provenance import create_tool_provenance, elevate_provenance
@@ -66,29 +67,76 @@ CRITICAL RULES:
 """
 
 
-DEFAULT_OLLAMA_TIMEOUT = int(os.getenv("RAPHAEL_OLLAMA_TIMEOUT", "120"))
+DEFAULT_OLLAMA_TIMEOUT = int(os.getenv("RAPHAEL_OLLAMA_TIMEOUT", "60"))
+DEFAULT_OLLAMA_NUM_CTX = int(os.getenv("RAPHAEL_OLLAMA_NUM_CTX", "4096"))
+DEFAULT_OLLAMA_THINK = os.getenv("RAPHAEL_OLLAMA_THINK", "false").strip().lower() in ("1", "true", "yes")
+
+
+def _extract_ollama_error(response: Optional[requests.Response]) -> str:
+    if response is None:
+        return ""
+    try:
+        data = response.json()
+        if isinstance(data, dict) and data.get("error"):
+            return str(data["error"])[:240]
+    except Exception:
+        pass
+    return (response.text or "").strip().replace("\n", " ")[:240]
 
 
 def call_llm_messages(
     messages: List[Dict[str, str]],
     timeout: int = DEFAULT_OLLAMA_TIMEOUT,
     model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> str:
-    """Send conversation messages to the local Ollama instance."""
+    """Send conversation messages to local Ollama or a configured cloud LLM provider."""
+    selected_provider = normalize_provider(provider)
+    if selected_provider != "ollama":
+        from app.agent.providers import call_provider_messages
+        return call_provider_messages(
+            provider=selected_provider,
+            messages=messages,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+        )
+
     selected_model = model or MODEL
+    payload: Dict[str, Any] = {
+        "model": selected_model,
+        "messages": messages,
+        "stream": False,
+        "options": {"num_ctx": DEFAULT_OLLAMA_NUM_CTX},
+    }
+    if not DEFAULT_OLLAMA_THINK:
+        payload["think"] = False
+
     try:
         response = requests.post(
             OLLAMA_URL,
-            json={
-                "model": selected_model,
-                "messages": messages,
-                "stream": False,
-            },
+            json=payload,
             timeout=timeout,
         )
+        # Fallback for older/non-thinking models that reject the 'think' parameter
+        if response.status_code == 400 and "think" in payload and "think" in (response.text or "").lower():
+            retry_payload = {k: v for k, v in payload.items() if k != "think"}
+            response = requests.post(OLLAMA_URL, json=retry_payload, timeout=timeout)
         response.raise_for_status()
         data = response.json()
         return data["message"]["content"]
+    except requests.exceptions.Timeout as e:
+        logger.error(f"Ollama timeout error for model '{selected_model}' after {timeout}s")
+        raise RuntimeError(f"Ollama timed out after {timeout}s (model '{selected_model}').") from e
+    except requests.exceptions.HTTPError as e:
+        status_code = e.response.status_code if e.response is not None else "unknown"
+        detail = _extract_ollama_error(e.response)
+        logger.error(f"Ollama HTTP error (status={status_code}, model={selected_model}): {detail}")
+        suffix = f" ({detail})" if detail else ""
+        raise RuntimeError(f"Ollama error (HTTP {status_code}) for '{selected_model}'{suffix}") from e
     except requests.exceptions.RequestException as e:
         logger.error(f"Ollama connection error: {e}")
         raise RuntimeError(f"Ollama service error: {e}") from e
@@ -260,6 +308,9 @@ def run_agent_loop(
     approved_action: Optional[str] = None,
     approved_parameters: Optional[Dict[str, Any]] = None,
     model: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Controlled agent execution loop integrating with the Central Tool Firewall."""
     context = security_context or SecurityContext()
@@ -305,16 +356,29 @@ def run_agent_loop(
         iteration_count += 1
 
         try:
-            if model and "model" in inspect.signature(llm_func).parameters:
-                response_text = llm_func(messages, model=model)
-            else:
-                response_text = llm_func(messages)
+            sig_params = inspect.signature(llm_func).parameters
+            call_kwargs: Dict[str, Any] = {}
+            if model and "model" in sig_params:
+                call_kwargs["model"] = model
+            if provider and "provider" in sig_params:
+                call_kwargs["provider"] = provider
+            if api_key and "api_key" in sig_params:
+                call_kwargs["api_key"] = api_key
+            if base_url and "base_url" in sig_params:
+                call_kwargs["base_url"] = base_url
+            response_text = llm_func(messages, **call_kwargs)
         except Exception as e:
-            logger.error(f"Agent failed to query LLM on iteration {iteration_count}: {e}")
+            err_detail = str(e).strip()
+            logger.error(f"Agent failed to query LLM on iteration {iteration_count}: {err_detail}")
+            friendly = (
+                err_detail
+                if err_detail.startswith(("Missing API key", "Missing model name", "Invalid base URL", "Ollama ", "OpenAI ", "Anthropic ", "Google Gemini ", "OpenRouter ", "Custom "))
+                else "The agent was unable to complete the request due to an external model service issue."
+            )
             return {
                 "status": "error",
                 "user_input": user_input,
-                "response": "The agent was unable to complete the request due to an external model service issue.",
+                "response": friendly,
                 "tool_calls": tool_call_history,
                 "decision": Decision.BLOCK.value,
                 "risk": 50,

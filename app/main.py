@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.agent.agent import MODEL as DEFAULT_MODEL, OLLAMA_URL, run_agent_loop
+from app.agent.providers import get_provider_catalog, normalize_provider, validate_custom_base_url
 from app.config import load_settings, validate_startup_config
 from app.database.storage import storage
 from app.security.auth import authenticate_request, require_permission
@@ -88,7 +89,7 @@ app.add_middleware(
     allow_origins=_initial_settings.cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type", "X-RAPHAEL-RESEARCH-TOKEN"],
+    allow_headers=["Authorization", "Content-Type", "X-RAPHAEL-RESEARCH-TOKEN", "X-RAPHAEL-PROVIDER-KEY"],
 )
 
 
@@ -401,6 +402,15 @@ def chat_endpoint(payload: ChatRequest, request: Request):
     )
 
     # Step 4: Controlled Agent Execution
+    selected_provider = normalize_provider(payload.provider)
+    provider_api_key = request.headers.get("X-RAPHAEL-PROVIDER-KEY", "").strip() or None
+    custom_base_url = None
+    if selected_provider == "custom" and payload.base_url:
+        try:
+            custom_base_url = validate_custom_base_url(payload.base_url)
+        except ValueError as val_err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
     try:
         agent_result = run_agent_loop(
             user_input=payload.message,
@@ -409,6 +419,9 @@ def chat_endpoint(payload: ChatRequest, request: Request):
             approved_action=approved_action,
             approved_parameters=approved_parameters,
             model=payload.model,
+            provider=selected_provider,
+            api_key=provider_api_key,
+            base_url=custom_base_url,
         )
     except Exception as exc:
         logger.error(f"Error during agent execution: {exc}")
@@ -785,6 +798,7 @@ def list_local_models(request: Request):
             "default_model": DEFAULT_MODEL,
             "count": len(models),
             "models": models,
+            "providers": get_provider_catalog(),
         }
     except Exception:
         return {
@@ -792,6 +806,7 @@ def list_local_models(request: Request):
             "default_model": DEFAULT_MODEL,
             "count": 0,
             "models": [],
+            "providers": get_provider_catalog(),
         }
 
 

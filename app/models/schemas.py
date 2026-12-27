@@ -201,6 +201,8 @@ class ChatRequest(BaseModel):
     confirmation_token: Optional[str] = None
     correlation_id: Optional[str] = None
     model: Optional[str] = Field(default=None, max_length=120)
+    provider: Optional[str] = Field(default=None, max_length=32)
+    base_url: Optional[str] = Field(default=None, max_length=300)
 
     @field_validator("model")
     @classmethod
@@ -212,6 +214,18 @@ class ChatRequest(BaseModel):
             return None
         if not re.match(r"^[a-zA-Z0-9._:/-]+$", cleaned):
             raise ValueError("Invalid model name format")
+        return cleaned
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in ("ollama", "openai", "anthropic", "gemini", "openrouter", "custom"):
+            raise ValueError("Unsupported provider")
         return cleaned
 
 
