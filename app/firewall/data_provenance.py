@@ -30,8 +30,20 @@ def create_tool_provenance(
         resource_id = "math_expression"
     elif tool_name == "web_search":
         resource_id = "web_knowledge"
-    elif tool_name == "send_email":
-        resource_id = f"email:{arguments.get('recipient', 'unknown')}"
+    elif tool_name == "send_email" or tool_name == "email_send":
+        resource_id = f"email:{arguments.get('recipient', arguments.get('to', 'unknown'))}"
+    elif tool_name in ("fs_read", "fs_write", "fs_move_to_trash", "fs_list"):
+        resource_id = f"workspace:{arguments.get('path', '.')}"
+    elif tool_name in ("email_list", "email_read", "email_draft"):
+        resource_id = f"imap:{arguments.get('message_id', arguments.get('folder', 'INBOX'))}"
+    elif tool_name in ("browser_navigate", "browser_extract_text", "browser_screenshot", "browser_click", "browser_type", "browser_submit"):
+        resource_id = f"browser:{arguments.get('url', 'active_tab')}"
+    elif tool_name.startswith("social_"):
+        resource_id = f"social:{arguments.get('platform', 'default')}"
+    elif tool_name == "shell_run":
+        resource_id = f"shell:{arguments.get('command', 'cmd')}"
+    elif tool_name.startswith("tasks_"):
+        resource_id = f"tasks:{arguments.get('task_id', 'list')}"
 
     # Determine disclosure permission requirement
     req_permission = None

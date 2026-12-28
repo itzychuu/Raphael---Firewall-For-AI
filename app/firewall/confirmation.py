@@ -577,6 +577,7 @@ def execute_approved_action(
     approval_id: str,
     confirmation_token: Optional[str] = None,
     user_id: Optional[str] = None,
+    permissions: Optional[List[str]] = None,
 ) -> Tuple[bool, Dict[str, Any], Optional[str], int]:
     """Execute an approved action directly through the security gateway.
 
@@ -712,7 +713,9 @@ def execute_approved_action(
         appr.status = ApprovalStatus.EXECUTED
 
     # Re-evaluate authorization and policy immediately before execution
-    from app.firewall.tool_firewall import tool_registry, evaluate_tool_policy
+    from app.firewall.behavior_models import DataSensitivity
+    from app.firewall.dlp_detector import scan_data_for_dlp
+    from app.firewall.tool_firewall import OUTBOUND_EGRESS_TOOLS, evaluate_tool_policy, tool_registry
     from app.models.schemas import SecurityContext
 
     reg = tool_registry.get(appr.tool_name)
@@ -720,12 +723,20 @@ def execute_approved_action(
         _set_approval_failed(approval_id)
         return False, {}, f"Tool '{appr.tool_name}' is not registered", 400
 
+    # Enforce mode & per-connector toggle at execution time (fail-closed)
+    if not tool_registry.is_tool_enabled(reg):
+        _set_approval_failed(approval_id)
+        return False, {}, f"Tool '{appr.tool_name}' is currently disabled by connector policy", 403
+
     exec_user_id = user_id or appr.user_id or "default_user"
     action_canonical = canonical_action_id(appr.tool_name, appr.parameters)
-    sec_ctx = SecurityContext(
-        user_id=exec_user_id,
-        confirmed_actions=[action_canonical],
-    )
+    ctx_kwargs: Dict[str, Any] = {
+        "user_id": exec_user_id,
+        "confirmed_actions": [action_canonical],
+    }
+    if permissions is not None:
+        ctx_kwargs["permissions"] = list(permissions)
+    sec_ctx = SecurityContext(**ctx_kwargs)
 
     if not sec_ctx.has_permission(reg.required_permission):
         _set_approval_failed(approval_id)
@@ -747,15 +758,27 @@ def execute_approved_action(
         _set_approval_failed(approval_id)
         return False, {}, f"Argument validation failed: {val_err}", 422
 
+    # Outbound argument DLP re-check before external dispatch
+    if reg.name in OUTBOUND_EGRESS_TOOLS and not sec_ctx.has_permission("disclose:restricted"):
+        _, arg_findings = scan_data_for_dlp(validated_args)
+        restricted_arg_findings = [f for f in arg_findings if f.sensitivity == DataSensitivity.RESTRICTED.value]
+        if restricted_arg_findings:
+            _set_approval_failed(approval_id)
+            cats = sorted({f.category.value for f in restricted_arg_findings})
+            return False, {}, f"Outbound action blocked: restricted sensitive data detected ({', '.join(cats)})", 403
+
     # Pre-execution policy re-check
     p3_dec, p3_risk, p3_reason = evaluate_tool_policy(reg, validated_args, sec_ctx)
     if p3_dec == Decision.BLOCK:
         _set_approval_failed(approval_id)
         return False, {}, f"Action blocked by policy: {p3_reason}", 403
 
-    # Sandboxed execution of mock tool
+    # Controlled execution of mock or enabled real tool
     try:
-        raw_result = reg.func(**validated_args)
+        call_args = dict(validated_args)
+        if getattr(reg, "inject_user_id", False):
+            call_args["user_id"] = exec_user_id
+        raw_result = reg.func(**call_args)
     except Exception as exc:
         _set_approval_failed(approval_id)
         log_audit_event(
@@ -923,6 +946,31 @@ def revoke_token(token: str) -> bool:
             _CHALLENGE_STORE[token].revoked = True
             return True
     return False
+
+
+def revoke_all_pending(session_id: str, reason: str = "Revoked by emergency kill switch") -> int:
+    """Atomically revoke all pending approvals for a session."""
+    revoked_count = 0
+    now = _now()
+    to_persist: List[str] = []
+    with _CHALLENGE_LOCK:
+        for appr in _APPROVAL_STORE.values():
+            if appr.session_id == session_id and appr.status == ApprovalStatus.PENDING:
+                appr.status = ApprovalStatus.REJECTED
+                appr.resolved_at = now
+                appr.resolution_reason = reason
+                _REVOKED_TOKENS.add(appr.token)
+                if appr.token in _CHALLENGE_STORE:
+                    _CHALLENGE_STORE[appr.token].revoked = True
+                to_persist.append(appr.approval_id)
+                revoked_count += 1
+    try:
+        from app.database.storage import storage
+        for aid in to_persist:
+            storage.update_approval_status(aid, ApprovalStatus.REJECTED.value, resolved_by="kill_switch", resolution_reason=reason)
+    except Exception:
+        pass
+    return revoked_count
 
 
 def get_challenge_info(token: str) -> Optional[ConfirmationChallenge]:

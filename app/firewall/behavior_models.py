@@ -23,6 +23,10 @@ class UserIntent(str, Enum):
     DATABASE_LOOKUP = "database_lookup"
     FILE_ACCESS = "file_access"
     COMMUNICATION = "communication"
+    BROWSER_ACTION = "browser_action"
+    SOCIAL_ACTION = "social_action"
+    TASK_MANAGEMENT = "task_management"
+    SYSTEM_COMMAND = "system_command"
     UNKNOWN = "unknown"
 
 
@@ -43,6 +47,9 @@ class BehavioralIndicator(str, Enum):
     SENSITIVE_DATA_MOVEMENT = "sensitive_data_movement"
     UNUSUAL_TOOL_CHAIN = "unusual_tool_chain"
     EXCESSIVE_TOOL_ACTIVITY = "excessive_tool_activity"
+    TAINTED_SIDE_EFFECT = "tainted_side_effect"
+    INDIRECT_INJECTION_DETECTED = "indirect_injection_detected"
+    EGRESS_EXFILTRATION_RISK = "egress_exfiltration_risk"
 
 
 class BehavioralEvent(BaseModel):
@@ -61,6 +68,7 @@ class BehavioralEvent(BaseModel):
     data_sensitivity: Optional[DataSensitivity] = None
     execution_outcome: Optional[str] = None
     security_indicators: List[str] = Field(default_factory=list)
+    tainted: bool = False
     metadata: Optional[Dict[str, Any]] = None
 
 

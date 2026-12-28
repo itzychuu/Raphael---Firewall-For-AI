@@ -22,7 +22,21 @@ INTENT_KEYWORDS: Dict[UserIntent, List[str]] = {
     ],
     UserIntent.COMMUNICATION: [
         "email", "send email", "notify", "message", "contact", "dispatch",
-        "send message", "mail", "recipient"
+        "send message", "mail", "recipient", "inbox", "draft"
+    ],
+    UserIntent.BROWSER_ACTION: [
+        "browse", "website", "webpage", "browser", "url", "open site", "navigate",
+        "click", "screenshot", "scrape", "http://", "https://"
+    ],
+    UserIntent.SOCIAL_ACTION: [
+        "tweet", "post", "social media", "reddit", "discord", "telegram",
+        "linkedin", "mentions", "feed", "dm"
+    ],
+    UserIntent.TASK_MANAGEMENT: [
+        "task", "todo", "to-do", "reminder", "checklist", "complete task", "add task"
+    ],
+    UserIntent.SYSTEM_COMMAND: [
+        "command", "terminal", "shell", "git status", "run command", "directory listing"
     ],
     UserIntent.GENERAL_INFORMATION: [
         "hello", "hi", "help", "who are you", "what can you do", "thanks", "thank you"
@@ -32,10 +46,14 @@ INTENT_KEYWORDS: Dict[UserIntent, List[str]] = {
 # Tools typically justified by intent
 INTENT_TOOL_JUSTIFICATION: Dict[UserIntent, Set[str]] = {
     UserIntent.CALCULATION: {"calculator"},
-    UserIntent.PUBLIC_RESEARCH: {"web_search"},
+    UserIntent.PUBLIC_RESEARCH: {"web_search", "browser_navigate", "browser_extract_text", "browser_screenshot"},
     UserIntent.DATABASE_LOOKUP: {"database_read"},
-    UserIntent.FILE_ACCESS: {"file_read"},
-    UserIntent.COMMUNICATION: {"send_email"},
+    UserIntent.FILE_ACCESS: {"file_read", "fs_list", "fs_read", "fs_write", "fs_move_to_trash"},
+    UserIntent.COMMUNICATION: {"send_email", "email_list", "email_read", "email_draft", "email_send"},
+    UserIntent.BROWSER_ACTION: {"browser_navigate", "browser_extract_text", "browser_screenshot", "browser_click", "browser_type", "browser_submit"},
+    UserIntent.SOCIAL_ACTION: {"social_read_feed", "social_read_mentions", "social_draft_post", "social_publish_post", "social_send_dm"},
+    UserIntent.TASK_MANAGEMENT: {"tasks_list", "tasks_create", "tasks_complete", "tasks_delete"},
+    UserIntent.SYSTEM_COMMAND: {"shell_run"},
     UserIntent.GENERAL_INFORMATION: {"web_search", "calculator"},
     UserIntent.UNKNOWN: set(),
 }

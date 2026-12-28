@@ -134,6 +134,26 @@ class SecurityStorage:
                 cursor.execute(
                     "CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);"
                 )
+
+                # User Tasks Table (Phase B real tasks connector)
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        task_id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        notes TEXT,
+                        due_date TEXT,
+                        priority TEXT NOT NULL DEFAULT 'normal',
+                        status TEXT NOT NULL DEFAULT 'open',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, status);"
+                )
                 conn.commit()
         except Exception as e:
             logger.error(f"Failed to initialize SQLite security database at {self.db_path}: {e}")
@@ -555,6 +575,73 @@ class SecurityStorage:
             "resolved_by": row["resolved_by"],
             "resolution_reason": row["resolution_reason"],
         }
+
+    # ================= TASKS =================
+    def create_task(
+        self,
+        task_id: str,
+        user_id: str,
+        title: str,
+        notes: Optional[str] = None,
+        due_date: Optional[str] = None,
+        priority: str = "normal",
+    ) -> Dict[str, Any]:
+        with self._lock, self._get_connection() as conn:
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            conn.execute(
+                """
+                INSERT INTO tasks (task_id, user_id, title, notes, due_date, priority, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                """,
+                (task_id, user_id, title, notes, due_date, priority, now_iso, now_iso),
+            )
+            conn.commit()
+        return {
+            "task_id": task_id,
+            "user_id": user_id,
+            "title": title,
+            "notes": notes,
+            "due_date": due_date,
+            "priority": priority,
+            "status": "open",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+
+    def list_tasks(self, user_id: str, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock, self._get_connection() as conn:
+            cur = conn.cursor()
+            if status_filter and status_filter in ("open", "completed"):
+                cur.execute(
+                    "SELECT * FROM tasks WHERE user_id = ? AND status = ? ORDER BY created_at DESC LIMIT 100;",
+                    (user_id, status_filter),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 100;",
+                    (user_id,),
+                )
+            rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def update_task_status(self, task_id: str, user_id: str, new_status: str) -> bool:
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock, self._get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ? AND user_id = ?;",
+                (new_status, now_iso, task_id, user_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def delete_task(self, task_id: str, user_id: str) -> bool:
+        with self._lock, self._get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE task_id = ? AND user_id = ?;",
+                (task_id, user_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
     # ================= MAINTENANCE =================
     def prune_expired_records(self, max_audit_age_seconds: int = 86400 * 30) -> int:

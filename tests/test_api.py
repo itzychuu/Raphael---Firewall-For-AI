@@ -852,16 +852,16 @@ def test_concurrent_token_redemption_results_in_at_most_one_execution():
         })
 
     def send_request():
-        with patch("app.agent.agent.call_llm_messages", side_effect=mock_llm_concurrent):
-            with patch.object(tool_reg, "func", email_spy):
-                return client.post(
-                    "/chat",
-                    json={"message": "Send concurrent email", "confirmation_token": token, "correlation_id": sid},
-                )
+        return client.post(
+            "/chat",
+            json={"message": "Send concurrent email", "confirmation_token": token, "correlation_id": sid},
+        )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [executor.submit(send_request) for _ in range(5)]
-        responses = [f.result() for f in futures]
+    with patch("app.agent.agent.call_llm_messages", side_effect=mock_llm_concurrent):
+        with patch.object(tool_reg, "func", email_spy):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+                futures = [executor.submit(send_request) for _ in range(5)]
+                responses = [f.result() for f in futures]
 
     # Exactly one request should succeed; others should be rejected as replayed
     success_count = sum(1 for r in responses if r.json().get("status") == "success")

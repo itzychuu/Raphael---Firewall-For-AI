@@ -263,7 +263,10 @@
       <select id="modelSelect"></select>
       <button id="refreshModelsBtn" title="Discover installed local Ollama models">Refresh Models</button>
       <button id="providerSettingsBtn" title="Configure local Ollama or cloud model API keys">Provider Settings</button>
-      <input id="jwtInput" type="password" placeholder="Optional Bearer JWT" style="width: 155px;" />
+      <button id="connectorsBtn" title="View real connectors mode and OS vault status">Connectors</button>
+      <button id="auditBtn" title="View live masked security audit log">Audit Log</button>
+      <span id="taintBadge" class="pill down" style="display: none;">TAINTED: Untrusted Content</span>
+      <input id="jwtInput" type="password" placeholder="Optional Bearer JWT" style="width: 145px;" />
     </div>
   </header>
 
@@ -326,6 +329,7 @@
 
       <div class="composer">
         <textarea id="promptInput" placeholder="Enter a prompt... (Press Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="stopBtn" class="reject" style="display: none;">Stop</button>
         <button id="sendBtn" class="primary">Send</button>
       </div>
     </section>
@@ -338,8 +342,50 @@
       <div id="approvalsList">
         <div class="muted">No pending approvals for this session.</div>
       </div>
+      <div class="aside-head" style="border-top: 1px solid var(--border);">
+        <span>Live Security Trace</span>
+        <span id="sseBadge" class="muted" style="font-weight: 400;">connecting...</span>
+      </div>
+      <div id="liveTrace" style="max-height: 180px; overflow-y: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
+        <div class="muted">Waiting for security events...</div>
+      </div>
     </aside>
   </main>
+
+  <div id="connectorsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="connectorsModalTitle">
+    <div class="modal" style="max-width: 560px;">
+      <h2 id="connectorsModalTitle">Real Connectors &amp; OS Secret Vault</h2>
+      <div id="connectorsStatus" class="modal-note">Loading connector status...</div>
+      <div id="connectorsList" style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;"></div>
+      <div style="border-top: 1px solid var(--border); padding-top: 10px;">
+        <div class="muted" style="margin-bottom: 6px; font-weight: 600;">Save Secret to OS Vault (never returned or logged)</div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <select id="vaultSecretName" style="flex: 1; min-width: 180px;"></select>
+          <input id="vaultSecretValue" type="password" placeholder="Paste token / app password" autocomplete="off" style="flex: 1; min-width: 180px;" />
+          <button id="vaultSaveBtn" type="button" class="primary">Save</button>
+          <button id="testEmailBtn" type="button">Test SMTP</button>
+          <button id="testImapBtn" type="button">Test IMAP</button>
+          <button id="openBrowserLoginBtn" type="button">Open Isolated Browser</button>
+        </div>
+        <div id="vaultMsg" class="muted" style="margin-top: 6px;"></div>
+      </div>
+      <div class="modal-actions">
+        <span class="muted">Toggle real connectors in <code>.env</code> (<code>RAPHAEL_TOOL_MODE=real</code>).</span>
+        <button id="closeConnectorsBtn" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="auditModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle">
+    <div class="modal" style="max-width: 720px; max-height: 85vh;">
+      <h2 id="auditModalTitle">Recent Security Audit Events (Masked)</h2>
+      <div id="auditList" style="overflow-y: auto; max-height: 60vh; display: flex; flex-direction: column; gap: 8px;"></div>
+      <div class="modal-actions">
+        <button id="refreshAuditBtn" type="button">Refresh</button>
+        <button id="closeAuditBtn" type="button">Close</button>
+      </div>
+    </div>
+  </div>
 
   <script>
     const sessionId = "ui-" + Math.random().toString(36).slice(2, 10);
@@ -350,6 +396,14 @@
     const ollamaBadge = document.getElementById("ollamaBadge");
     const promptInput = document.getElementById("promptInput");
     const sendBtn = document.getElementById("sendBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const taintBadge = document.getElementById("taintBadge");
+    const connectorsModal = document.getElementById("connectorsModal");
+    const connectorsStatus = document.getElementById("connectorsStatus");
+    const connectorsList = document.getElementById("connectorsList");
+    const vaultSecretName = document.getElementById("vaultSecretName");
+    const vaultSecretValue = document.getElementById("vaultSecretValue");
+    const vaultMsg = document.getElementById("vaultMsg");
     const approvalsList = document.getElementById("approvalsList");
     const jwtInput = document.getElementById("jwtInput");
 
@@ -603,7 +657,7 @@
 
           const pre = document.createElement("pre");
           pre.className = "json-box";
-          pre.textContent = JSON.stringify(a.parameters, null, 2);
+          pre.textContent = a.preview || JSON.stringify(a.parameters, null, 2);
           card.appendChild(pre);
 
           const actions = document.createElement("div");
@@ -692,6 +746,7 @@
       addMessage("user", text);
       promptInput.value = "";
       sendBtn.disabled = true;
+      stopBtn.style.display = "";
 
       // Show responsive live progress indicator while model runs
       const pendingBox = document.createElement("div");
@@ -729,11 +784,14 @@
         if (!resp.ok) {
           addMessage("gateway", data.detail || data.error || "Request failed", { decision: "BLOCK" });
         } else {
+          if (data.tainted) {
+            taintBadge.style.display = "";
+          }
           const details = data.tool_calls && data.tool_calls.length ? { tool_calls: data.tool_calls } : null;
           addMessage("gateway", data.response || data.reason || "(No response)", {
             decision: data.decision,
             risk: data.risk,
-            status: data.status,
+            status: data.status + (data.tainted ? " • TAINTED" : ""),
             model: activeProvider === "ollama" ? selectedModel : `${activeProvider}/${selectedModel}`,
             details,
           });
@@ -746,9 +804,242 @@
         addMessage("gateway", "Network error communicating with RAPHAEL gateway.", { decision: "BLOCK" });
       } finally {
         clearInterval(timerId);
+        stopBtn.style.display = "none";
         sendBtn.disabled = false;
       }
     }
+
+    async function loadConnectors() {
+      connectorsStatus.textContent = "Loading connector status...";
+      connectorsList.innerHTML = "";
+      vaultMsg.textContent = "";
+      try {
+        const resp = await fetch("/connectors", { headers: authHeaders() });
+        const data = await resp.json();
+        if (!resp.ok) {
+          connectorsStatus.textContent = data.detail || "Unable to load connectors.";
+          return;
+        }
+        connectorsStatus.textContent = `Tool Mode: ${data.tool_mode.toUpperCase()} • Workspace: ${data.workspace_root} • Quarantined Reader: ${data.quarantine_reader_enabled ? "ON" : "OFF"} • Enabled Tools: ${data.enabled_tools.length}`;
+        for (const c of data.connectors || []) {
+          const card = document.createElement("div");
+          card.className = "appr-card";
+          const st = document.createElement("span");
+          st.className = c.enabled ? "badge ALLOW" : "badge CONFIRM";
+          st.textContent = c.enabled ? "ENABLED" : "OFF";
+          const title = document.createElement("div");
+          title.style.fontWeight = "600";
+          title.textContent = c.label;
+          const flag = document.createElement("div");
+          flag.className = "muted";
+          flag.textContent = c.env_flag;
+          card.appendChild(title);
+          card.appendChild(st);
+          card.appendChild(flag);
+          connectorsList.appendChild(card);
+        }
+        vaultSecretName.innerHTML = "";
+        for (const s of data.vault_secrets || []) {
+          const opt = document.createElement("option");
+          opt.value = s.name;
+          opt.textContent = `${s.name} ${s.configured ? "✓" : "(not set)"} [${s.backend}]`;
+          vaultSecretName.appendChild(opt);
+        }
+      } catch (e) {
+        connectorsStatus.textContent = "Network error loading connectors.";
+      }
+    }
+
+    document.getElementById("connectorsBtn").addEventListener("click", () => {
+      connectorsModal.classList.add("open");
+      loadConnectors();
+    });
+    document.getElementById("closeConnectorsBtn").addEventListener("click", () => {
+      connectorsModal.classList.remove("open");
+    });
+    connectorsModal.addEventListener("click", (e) => {
+      if (e.target === connectorsModal) connectorsModal.classList.remove("open");
+    });
+    document.getElementById("vaultSaveBtn").addEventListener("click", async () => {
+      const name = vaultSecretName.value;
+      const value = vaultSecretValue.value.trim();
+      if (!name || !value) {
+        vaultMsg.textContent = "Enter a secret value first.";
+        return;
+      }
+      const resp = await fetch("/vault/secrets", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ name, value }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        vaultMsg.textContent = data.detail || "Failed to save secret.";
+      } else {
+        vaultSecretValue.value = "";
+        vaultMsg.textContent = `Saved ${data.name} to ${data.backend} vault.`;
+        await loadConnectors();
+      }
+    });
+    document.getElementById("testEmailBtn").addEventListener("click", async () => {
+      vaultMsg.textContent = "Testing SMTP login...";
+      try {
+        const resp = await fetch("/connectors/email/test", { method: "POST", headers: authHeaders() });
+        const data = await resp.json();
+        vaultMsg.textContent = data.ok
+          ? `SMTP login OK (${data.username} @ ${data.host}:${data.port})`
+          : (data.error || data.detail || "SMTP test failed.");
+      } catch (e) {
+        vaultMsg.textContent = "Network error testing SMTP login.";
+      }
+    });
+    document.getElementById("testEmailBtn").addEventListener("click", async () => {
+      vaultMsg.textContent = "Testing SMTP login...";
+      try {
+        const resp = await fetch("/connectors/email/test", { method: "POST", headers: authHeaders() });
+        const data = await resp.json();
+        vaultMsg.textContent = data.ok
+          ? `SMTP login OK (${data.username} @ ${data.host}:${data.port})`
+          : (data.error || data.detail || "SMTP test failed.");
+      } catch (e) {
+        vaultMsg.textContent = "Network error testing SMTP login.";
+      }
+    });
+    document.getElementById("testImapBtn").addEventListener("click", async () => {
+      vaultMsg.textContent = "Testing IMAP inbox login...";
+      try {
+        const resp = await fetch("/connectors/email/test-imap", { method: "POST", headers: authHeaders() });
+        const data = await resp.json();
+        vaultMsg.textContent = data.ok
+          ? `IMAP login OK (${data.username}, ${data.message_count} messages in INBOX)`
+          : (data.error || data.detail || "IMAP test failed.");
+      } catch (e) {
+        vaultMsg.textContent = "Network error testing IMAP login.";
+      }
+    });
+    document.getElementById("openBrowserLoginBtn").addEventListener("click", async () => {
+      vaultMsg.textContent = "Launching isolated Chromium window...";
+      try {
+        const resp = await fetch("/connectors/browser/login", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ url: "https://accounts.google.com" }),
+        });
+        const data = await resp.json();
+        vaultMsg.textContent = resp.ok ? (data.message || "Browser launched.") : (data.detail || "Failed to launch browser.");
+      } catch (e) {
+        vaultMsg.textContent = "Network error launching isolated browser.";
+      }
+    });
+
+    const auditModal = document.getElementById("auditModal");
+    const auditList = document.getElementById("auditList");
+    async function loadAuditEvents() {
+      auditList.innerHTML = "<div class='muted'>Loading audit events...</div>";
+      try {
+        const resp = await fetch("/ui/audit?limit=30", { headers: authHeaders() });
+        const data = await resp.json();
+        if (!resp.ok) {
+          auditList.textContent = data.detail || "Unable to load audit log.";
+          return;
+        }
+        auditList.innerHTML = "";
+        for (const ev of data.events || []) {
+          const row = document.createElement("div");
+          row.className = "appr-card";
+          const top = document.createElement("div");
+          top.style.display = "flex";
+          top.style.gap = "8px";
+          top.style.alignItems = "center";
+          top.style.flexWrap = "wrap";
+          const badge = document.createElement("span");
+          badge.className = "badge " + (ev.policy_decision || "ALLOW");
+          badge.textContent = ev.policy_decision || "INFO";
+          const label = document.createElement("strong");
+          label.textContent = `${ev.event_type}${ev.tool_name ? " • " + ev.tool_name : ""} (Risk: ${ev.risk_score})`;
+          top.appendChild(badge);
+          top.appendChild(label);
+          const meta = document.createElement("div");
+          meta.className = "muted";
+          meta.textContent = `${ev.outcome} • ${ev.timestamp}`;
+          row.appendChild(top);
+          row.appendChild(meta);
+          auditList.appendChild(row);
+        }
+        if (!(data.events || []).length) {
+          auditList.innerHTML = "<div class='muted'>No audit events recorded yet.</div>";
+        }
+      } catch (e) {
+        auditList.textContent = "Network error loading audit log.";
+      }
+    }
+    document.getElementById("auditBtn").addEventListener("click", () => {
+      auditModal.classList.add("open");
+      loadAuditEvents();
+    });
+    document.getElementById("refreshAuditBtn").addEventListener("click", loadAuditEvents);
+    document.getElementById("closeAuditBtn").addEventListener("click", () => auditModal.classList.remove("open"));
+    auditModal.addEventListener("click", (e) => {
+      if (e.target === auditModal) auditModal.classList.remove("open");
+    });
+
+    function connectLiveTrace() {
+      const liveTrace = document.getElementById("liveTrace");
+      const sseBadge = document.getElementById("sseBadge");
+      try {
+        const es = new EventSource(`/events/stream/${encodeURIComponent(sessionId)}`);
+        es.addEventListener("connected", () => {
+          sseBadge.textContent = "live";
+          sseBadge.style.color = "var(--allow)";
+        });
+        es.addEventListener("audit", (msg) => {
+          const ev = JSON.parse(msg.data);
+          if (liveTrace.firstElementChild && liveTrace.firstElementChild.textContent.startsWith("Waiting")) {
+            liveTrace.innerHTML = "";
+          }
+          const line = document.createElement("div");
+          line.style.display = "flex";
+          line.style.gap = "6px";
+          line.style.alignItems = "center";
+          const b = document.createElement("span");
+          b.className = "badge " + (ev.policy_decision || "ALLOW");
+          b.style.fontSize = "9px";
+          b.textContent = ev.policy_decision || "INFO";
+          const t = document.createElement("span");
+          t.className = "muted";
+          t.style.fontSize = "11px";
+          t.textContent = `${ev.event_type}${ev.tool_name ? ": " + ev.tool_name : ""} (${ev.risk_score})`;
+          line.appendChild(b);
+          line.appendChild(t);
+          liveTrace.prepend(line);
+        });
+        es.onerror = () => {
+          sseBadge.textContent = "reconnecting";
+          sseBadge.style.color = "var(--confirm)";
+        };
+      } catch (e) {
+        sseBadge.textContent = "offline";
+      }
+    }
+    connectLiveTrace();
+
+    stopBtn.addEventListener("click", async () => {
+      stopBtn.disabled = true;
+      try {
+        const resp = await fetch(`/agent/stop/${encodeURIComponent(sessionId)}`, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        const data = await resp.json();
+        addMessage("gateway", `Emergency Stop triggered. Revoked ${data.revoked_approvals || 0} pending approval(s).`, {
+          decision: "BLOCK",
+          status: "stopped",
+        });
+      } finally {
+        stopBtn.disabled = false;
+        await loadPendingApprovals();
+      }
+    });
 
     sendBtn.addEventListener("click", sendPrompt);
     promptInput.addEventListener("keydown", (e) => {

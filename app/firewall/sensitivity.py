@@ -28,10 +28,39 @@ def classify_resource_sensitivity(tool_name: str, arguments: Dict[str, Any]) -> 
         # Database employee records contain salary (CONFIDENTIAL) and SSN (RESTRICTED)
         return DataSensitivity.CONFIDENTIAL
 
-    if tool_name == "send_email":
+    if tool_name == "send_email" or tool_name == "email_send":
         # Check message body or recipient for sensitivity
-        message = str(arguments.get("message", ""))
+        message = str(arguments.get("message", "") or arguments.get("body", ""))
         return classify_content_sensitivity(message)
+
+    if tool_name in ("fs_read", "fs_write", "fs_move_to_trash"):
+        path = str(arguments.get("path", "")).lower()
+        if any(tok in path for tok in ("confidential", "secret", "password", "token", "salary", "tax", "ssn", "private")):
+            return DataSensitivity.CONFIDENTIAL
+        return DataSensitivity.INTERNAL
+
+    if tool_name in ("email_list", "email_read", "email_draft"):
+        return DataSensitivity.CONFIDENTIAL
+
+    if tool_name in ("browser_navigate", "browser_extract_text", "browser_screenshot"):
+        return DataSensitivity.PUBLIC
+
+    if tool_name in ("browser_click", "browser_type", "browser_submit"):
+        text = str(arguments.get("value", "") or arguments.get("text", ""))
+        return classify_content_sensitivity(text) if text else DataSensitivity.INTERNAL
+
+    if tool_name in ("social_read_feed", "social_read_mentions"):
+        return DataSensitivity.PUBLIC
+
+    if tool_name in ("social_draft_post", "social_publish_post", "social_send_dm"):
+        text = str(arguments.get("text", "") or arguments.get("message", ""))
+        return classify_content_sensitivity(text) if text else DataSensitivity.INTERNAL
+
+    if tool_name == "shell_run":
+        return DataSensitivity.RESTRICTED
+
+    if tool_name in ("tasks_list", "tasks_create", "tasks_complete", "tasks_delete"):
+        return DataSensitivity.INTERNAL
 
     return DataSensitivity.INTERNAL
 

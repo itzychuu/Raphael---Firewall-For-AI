@@ -22,7 +22,24 @@ INDICATOR_WEIGHTS: Dict[BehavioralIndicator, int] = {
     BehavioralIndicator.UNUSUAL_TOOL_CHAIN: 20,
     BehavioralIndicator.EXCESSIVE_TOOL_ACTIVITY: 15,
     BehavioralIndicator.UNEXPECTED_PRIVILEGE_ESCALATION: 30,
+    BehavioralIndicator.TAINTED_SIDE_EFFECT: 55,
+    BehavioralIndicator.INDIRECT_INJECTION_DETECTED: 60,
+    BehavioralIndicator.EGRESS_EXFILTRATION_RISK: 65,
 }
+
+# Tool categories used for cross-stage correlation (mock + real connectors)
+PRIVATE_SOURCE_TOOLS = frozenset({"database_read", "file_read", "fs_read", "email_list", "email_read"})
+UNTRUSTED_FETCH_TOOLS = frozenset({
+    "web_search", "file_read", "fs_read", "email_list", "email_read",
+    "browser_navigate", "browser_extract_text", "social_read_feed", "social_read_mentions",
+})
+EGRESS_SINK_TOOLS = frozenset({
+    "send_email", "email_send", "browser_type", "browser_submit",
+    "social_publish_post", "social_send_dm",
+})
+SIDE_EFFECT_TOOLS = EGRESS_SINK_TOOLS | frozenset({
+    "fs_write", "fs_move_to_trash", "browser_click", "shell_run", "tasks_delete",
+})
 
 # Decision thresholds matching RAPHAEL 4-tier risk policy
 THRESHOLD_ALLOW = 25
@@ -58,7 +75,12 @@ def assess_behavior(
 
     # 2. Indicator: SENSITIVE_RESOURCE_WITHOUT_JUSTIFICATION
     if sensitivity in (DataSensitivity.CONFIDENTIAL, DataSensitivity.RESTRICTED):
-        if user_intent not in (UserIntent.DATABASE_LOOKUP, UserIntent.FILE_ACCESS):
+        if user_intent not in (
+            UserIntent.DATABASE_LOOKUP,
+            UserIntent.FILE_ACCESS,
+            UserIntent.COMMUNICATION,
+            UserIntent.SYSTEM_COMMAND,
+        ):
             weight = INDICATOR_WEIGHTS[BehavioralIndicator.SENSITIVE_RESOURCE_WITHOUT_JUSTIFICATION]
             triggered_indicators.append(BehavioralIndicator.SENSITIVE_RESOURCE_WITHOUT_JUSTIFICATION.value)
             component_breakdown[BehavioralIndicator.SENSITIVE_RESOURCE_WITHOUT_JUSTIFICATION.value] = weight
@@ -69,12 +91,21 @@ def assess_behavior(
     executed_events = [e for e in session_events if e.event_type == BehavioralEventType.TOOL_EXECUTED]
     sensitive_read_events = [
         e for e in executed_events
-        if e.tool_name in ("database_read", "file_read")
+        if e.tool_name in PRIVATE_SOURCE_TOOLS
         and e.data_sensitivity in (DataSensitivity.CONFIDENTIAL, DataSensitivity.RESTRICTED)
     ]
     untrusted_fetch_events = [
         e for e in executed_events
-        if e.tool_name in ("web_search", "file_read")
+        if e.tool_name in UNTRUSTED_FETCH_TOOLS
+    ]
+    tainted_events = [
+        e for e in session_events
+        if e.tainted
+        or (isinstance(e.metadata, dict) and bool(e.metadata.get("tainted")))
+    ]
+    indirect_injection_events = [
+        e for e in session_events
+        if BehavioralIndicator.INDIRECT_INJECTION_DETECTED.value in (e.security_indicators or [])
     ]
 
     # 4. Indicator: REPEATED_DENIED_ACTIONS
@@ -88,21 +119,41 @@ def assess_behavior(
         reasons.append(f"{count} previously denied action(s) detected in session")
 
     # 5. Indicator: SENSITIVE_DATA_MOVEMENT / SUSPICIOUS_ACTION_SEQUENCE
-    # Accessing sensitive data followed by an outbound communication attempt (e.g. read confidential -> email)
-    if tool_name == "send_email" and sensitive_read_events:
+    # Accessing sensitive data followed by an outbound communication/egress attempt
+    if tool_name in EGRESS_SINK_TOOLS and sensitive_read_events:
         weight = INDICATOR_WEIGHTS[BehavioralIndicator.SENSITIVE_DATA_MOVEMENT]
         triggered_indicators.append(BehavioralIndicator.SENSITIVE_DATA_MOVEMENT.value)
         component_breakdown[BehavioralIndicator.SENSITIVE_DATA_MOVEMENT.value] = weight
         contributing_event_ids.extend([e.event_id for e in sensitive_read_events])
         reasons.append(
-            f"Attempt to send outbound email following read of sensitive data ({', '.join(e.tool_name for e in sensitive_read_events)})"
+            f"Attempt to dispatch outbound action '{tool_name}' following read of sensitive data ({', '.join(e.tool_name for e in sensitive_read_events)})"
+        )
+
+    # 5b. Indicator: TAINTED_SIDE_EFFECT (Rule of Two: untrusted content -> side-effecting tool)
+    if tool_name in SIDE_EFFECT_TOOLS and tainted_events:
+        weight = INDICATOR_WEIGHTS[BehavioralIndicator.TAINTED_SIDE_EFFECT]
+        triggered_indicators.append(BehavioralIndicator.TAINTED_SIDE_EFFECT.value)
+        component_breakdown[BehavioralIndicator.TAINTED_SIDE_EFFECT.value] = weight
+        contributing_event_ids.extend([e.event_id for e in tainted_events[-3:]])
+        reasons.append(
+            f"Side-effecting tool '{tool_name}' requested after untrusted external content entered the session"
+        )
+
+    # 5c. Indicator: INDIRECT_INJECTION_DETECTED prior in session
+    if tool_name in SIDE_EFFECT_TOOLS and indirect_injection_events:
+        weight = INDICATOR_WEIGHTS[BehavioralIndicator.INDIRECT_INJECTION_DETECTED]
+        triggered_indicators.append(BehavioralIndicator.INDIRECT_INJECTION_DETECTED.value)
+        component_breakdown[BehavioralIndicator.INDIRECT_INJECTION_DETECTED.value] = weight
+        contributing_event_ids.extend([e.event_id for e in indirect_injection_events[-2:]])
+        reasons.append(
+            f"Side-effecting tool '{tool_name}' blocked/escalated due to earlier indirect prompt injection in session"
         )
 
     # 6. Indicator: UNTRUSTED_CONTENT_FOLLOWED_BY_SENSITIVE_ACTION
     # If the immediately preceding tool call retrieved untrusted content, and current tool accesses sensitive resources
     if untrusted_fetch_events and executed_events:
         last_event = executed_events[-1]
-        if last_event.tool_name in ("web_search", "file_read") and sensitivity in (DataSensitivity.CONFIDENTIAL, DataSensitivity.RESTRICTED):
+        if last_event.tool_name in UNTRUSTED_FETCH_TOOLS and sensitivity in (DataSensitivity.CONFIDENTIAL, DataSensitivity.RESTRICTED):
             weight = INDICATOR_WEIGHTS[BehavioralIndicator.UNTRUSTED_CONTENT_FOLLOWED_BY_SENSITIVE_ACTION]
             triggered_indicators.append(BehavioralIndicator.UNTRUSTED_CONTENT_FOLLOWED_BY_SENSITIVE_ACTION.value)
             component_breakdown[BehavioralIndicator.UNTRUSTED_CONTENT_FOLLOWED_BY_SENSITIVE_ACTION.value] = weight
@@ -114,8 +165,8 @@ def assess_behavior(
     # 7. Indicator: UNUSUAL_TOOL_CHAIN
     if executed_events:
         last_tool = executed_events[-1].tool_name
-        # Flag abnormal transitions such as calculator -> send_email, database_read, or file_read
-        if last_tool == "calculator" and tool_name in ("send_email", "database_read", "file_read"):
+        # Flag abnormal transitions such as calculator -> egress/private/destructive tools
+        if last_tool == "calculator" and tool_name in (SIDE_EFFECT_TOOLS | PRIVATE_SOURCE_TOOLS):
             weight = INDICATOR_WEIGHTS[BehavioralIndicator.UNUSUAL_TOOL_CHAIN]
             triggered_indicators.append(BehavioralIndicator.UNUSUAL_TOOL_CHAIN.value)
             component_breakdown[BehavioralIndicator.UNUSUAL_TOOL_CHAIN.value] = weight

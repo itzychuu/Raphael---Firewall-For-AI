@@ -107,15 +107,19 @@ def normalize_provider(provider: Optional[str]) -> str:
     return pid
 
 
+from app.security.egress_guard import validate_egress_url
+from app.security.vault import get_secret
+
+
 def resolve_api_key(provider: str, request_api_key: Optional[str] = None) -> Optional[str]:
-    """Resolve API key from request header first, then environment variables."""
+    """Resolve API key from request header first, then OS vault / environment variables."""
     if request_api_key and request_api_key.strip():
         return request_api_key.strip()
     spec = PROVIDER_SPECS.get(provider)
     if not spec:
         return None
     for env_var in spec.env_key_vars:
-        val = os.getenv(env_var, "").strip()
+        val = get_secret(env_var, env_fallback=True)
         if val:
             return val
     return None
@@ -125,7 +129,7 @@ def get_provider_catalog() -> List[Dict[str, Any]]:
     """Return safe provider metadata without ever exposing API key values."""
     catalog: List[Dict[str, Any]] = []
     for spec in PROVIDER_SPECS.values():
-        env_configured = any(bool(os.getenv(k, "").strip()) for k in spec.env_key_vars)
+        env_configured = any(bool(get_secret(k, env_fallback=True)) for k in spec.env_key_vars)
         default_url = (
             os.getenv("RAPHAEL_CLOUD_BASE_URL", spec.default_base_url)
             if spec.id == "custom"
@@ -148,48 +152,12 @@ def get_provider_catalog() -> List[Dict[str, Any]]:
     return catalog
 
 
-def _is_loopback_host(hostname: str) -> bool:
-    if hostname.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return False
-
-
 def validate_custom_base_url(base_url: str, env: Optional[str] = None) -> str:
-    """Validate a custom OpenAI-compatible base URL to prevent unsafe SSRF targets."""
+    """Validate a custom OpenAI-compatible base URL using central egress SSRF protection."""
     cleaned = (base_url or "").strip().rstrip("/")
     if not cleaned:
         raise ValueError("Custom provider requires a Base URL (e.g., https://api.groq.com/openai/v1).")
-
-    parsed = urlparse(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").strip().lower()
-    runtime_env = (env or os.getenv("RAPHAEL_ENV", "development")).strip().lower()
-
-    if not host:
-        raise ValueError("Invalid base URL: missing hostname.")
-    if parsed.username or parsed.password:
-        raise ValueError("Invalid base URL: embedded credentials are not permitted.")
-    if scheme not in ("https", "http"):
-        raise ValueError("Invalid base URL: only https:// (or loopback http:// in dev) is permitted.")
-
-    if scheme == "http":
-        if runtime_env == "production" or not _is_loopback_host(host):
-            raise ValueError("Custom base URL must use https:// (http:// is only allowed for localhost in development).")
-
-    # Block cloud metadata / link-local / unspecified IP ranges
-    if host in ("metadata.google.internal", "metadata"):
-        raise ValueError("Invalid base URL: target host is not permitted.")
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
-    if ip is not None and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):
-        raise ValueError("Invalid base URL: target IP range is not permitted.")
-
-    return cleaned
+    return validate_egress_url(cleaned, env=env, allow_http_loopback=True, resolve_dns=False).rstrip("/")
 
 
 def normalize_openai_chat_url(base_url: str) -> str:

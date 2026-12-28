@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from app.firewall.behavior_models import (
     BehavioralEvent,
     BehavioralEventType,
+    BehavioralIndicator,
     DataSensitivity,
     UserIntent,
 )
@@ -32,6 +33,8 @@ def _dict_to_event(d: Dict[str, Any]) -> BehavioralEvent:
     if isinstance(d_sens, str) and d_sens in DataSensitivity._value2member_map_:
         data_sensitivity = DataSensitivity(d_sens)
 
+    metadata = d.get("metadata")
+    is_tainted = bool(d.get("tainted")) or bool(isinstance(metadata, dict) and metadata.get("tainted"))
     return BehavioralEvent(
         event_id=str(d.get("event_id", "")),
         session_id=str(d.get("session_id", "")),
@@ -46,7 +49,8 @@ def _dict_to_event(d: Dict[str, Any]) -> BehavioralEvent:
         data_sensitivity=data_sensitivity,
         execution_outcome=d.get("execution_outcome"),
         security_indicators=d.get("security_indicators") or [],
-        metadata=d.get("metadata"),
+        tainted=is_tainted,
+        metadata=metadata,
     )
 
 
@@ -91,6 +95,9 @@ class SessionHistoryManager:
             self._sessions[session_id].append(event)
 
         # Persist event to storage (outside memory lock to minimize latency)
+        persisted_metadata = dict(event.metadata) if isinstance(event.metadata, dict) else {}
+        if event.tainted:
+            persisted_metadata["tainted"] = True
         st = self._get_storage()
         if st:
             try:
@@ -108,7 +115,7 @@ class SessionHistoryManager:
                     data_sensitivity=event.data_sensitivity.value if event.data_sensitivity and hasattr(event.data_sensitivity, "value") else None,
                     execution_outcome=event.execution_outcome,
                     security_indicators=event.security_indicators,
-                    metadata=event.metadata,
+                    metadata=persisted_metadata or None,
                 )
             except Exception as e:
                 logger.warning(f"Failed to persist session event {event.event_id}: {e}")
@@ -166,6 +173,15 @@ class SessionHistoryManager:
                 st.clear_all_sessions()
             except Exception:
                 pass
+
+    def is_session_tainted(self, session_id: str) -> bool:
+        """Return True if any untrusted external content has entered this session."""
+        return any(
+            ev.tainted
+            or (isinstance(ev.metadata, dict) and bool(ev.metadata.get("tainted")))
+            or BehavioralIndicator.INDIRECT_INJECTION_DETECTED.value in (ev.security_indicators or [])
+            for ev in self.get_session_events(session_id)
+        )
 
     def get_session_count(self) -> int:
         """Return the number of active tracked sessions in memory."""

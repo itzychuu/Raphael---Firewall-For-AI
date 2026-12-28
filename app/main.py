@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
+import asyncio
 import datetime
+import json
 import logging
 import uuid
 from typing import Any, Dict, List, Optional
@@ -9,11 +11,12 @@ import requests
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from app.agent.agent import MODEL as DEFAULT_MODEL, OLLAMA_URL, run_agent_loop
+from app.agent.agent import MODEL as DEFAULT_MODEL, OLLAMA_URL, run_agent_loop, trigger_kill_switch
 from app.agent.providers import get_provider_catalog, normalize_provider, validate_custom_base_url
 from app.config import load_settings, validate_startup_config
+from app.security.vault import delete_secret, list_configured_secrets, set_secret
 from app.database.storage import storage
 from app.security.auth import authenticate_request, require_permission
 from app.security.rbac import Role
@@ -27,6 +30,7 @@ from app.firewall.confirmation import (
     get_challenge_info,
     list_pending_approvals,
     reject_action,
+    revoke_all_pending,
     validate_and_consume_challenge,
 )
 from app.firewall.dlp_detector import scan_data_for_dlp
@@ -88,7 +92,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_initial_settings.cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-RAPHAEL-RESEARCH-TOKEN", "X-RAPHAEL-PROVIDER-KEY"],
 )
 
@@ -468,6 +472,7 @@ def chat_endpoint(payload: ChatRequest, request: Request):
         reason=agent_result.get("error") or agent_result.get("reason"),
         confirmation_token=agent_result.get("confirmation_token"),
         output_inspection=agent_result.get("output_inspection"),
+        tainted=bool(agent_result.get("tainted", False)),
     )
 
 
@@ -552,6 +557,32 @@ def _enforce_approval_rate_limit(request: Request, action_name: str) -> Optional
     return None
 
 
+def _build_approval_preview(tool_name: str, parameters: Dict[str, Any]) -> str:
+    """Build a human-readable approval preview for high-impact tool actions."""
+    params = parameters or {}
+    if tool_name == "email_send":
+        return f"To: {params.get('to', '')}\nSubject: {params.get('subject', 'Message')}\n\n{str(params.get('body', ''))[:1000]}"
+    if tool_name == "send_email":
+        return f"To: {params.get('recipient', '')}\nSubject: {params.get('subject', 'Notification')}\n\n{str(params.get('message', ''))[:1000]}"
+    if tool_name == "fs_write":
+        from app.tools.real.files import build_write_diff_preview
+        return build_write_diff_preview(str(params.get("path", "")), str(params.get("content", "")))
+    if tool_name == "fs_move_to_trash":
+        return f"Move to reversible workspace .trash:\n  {params.get('path', '')}"
+    if tool_name == "shell_run":
+        return f"$ {params.get('command', '')}"
+    if tool_name in ("social_publish_post", "social_send_dm"):
+        dest = params.get("target") or params.get("recipient_id") or "(default)"
+        body = params.get("text") or params.get("message") or ""
+        return f"Platform: {params.get('platform', '')}\nTarget: {dest}\n\n{str(body)[:1000]}"
+    if tool_name in ("browser_click", "browser_type", "browser_submit"):
+        extra = f"\nValue length: {len(str(params.get('value', '')))}" if "value" in params else ""
+        return f"URL: {params.get('url', '')}\nSelector: {params.get('selector', '')}{extra}"
+    if tool_name == "tasks_delete":
+        return f"Delete task ID: {params.get('task_id', '')}"
+    return json.dumps(mask_sensitive_data(params), indent=2)[:800]
+
+
 @app.get("/approvals/pending", response_model=PendingApprovalsResponse)
 def get_pending_approvals(request: Request, session_id: Optional[str] = None):
     """List all pending confirmation challenges awaiting human approval."""
@@ -581,6 +612,7 @@ def get_pending_approvals(request: Request, session_id: Optional[str] = None):
                 resolved_by=a.resolved_by,
                 resolution_reason=a.resolution_reason,
                 confirmation_token=None,
+                preview=_build_approval_preview(a.tool_name, safe_params),
             )
         )
     return PendingApprovalsResponse(count=len(records), approvals=records)
@@ -617,6 +649,7 @@ def get_approval_endpoint(approval_id: str, request: Request):
         resolved_by=appr.resolved_by,
         resolution_reason=appr.resolution_reason,
         confirmation_token=None,
+        preview=_build_approval_preview(appr.tool_name, safe_params),
     )
 
 
@@ -741,6 +774,7 @@ def execute_approval_endpoint(
         approval_id=approval_id,
         confirmation_token=token,
         user_id=effective_user_id,
+        permissions=list(identity.permissions),
     )
 
     if not success:
@@ -808,6 +842,191 @@ def list_local_models(request: Request):
             "models": [],
             "providers": get_provider_catalog(),
         }
+
+
+@app.get("/connectors")
+def list_connectors(request: Request):
+    """Return safe status of mock/real tool mode, enabled connectors, and vault secret presence."""
+    identity = authenticate_request(request)
+    require_permission(identity, "chat:execute")
+    cfg = load_settings()
+    enabled_tools = sorted(tool_registry.list_enabled_tools().keys())
+    return {
+        "tool_mode": cfg.tool_mode,
+        "quarantine_reader_enabled": cfg.quarantine_reader_enabled,
+        "workspace_root": cfg.workspace_root,
+        "connectors": [
+            {"id": "files", "label": "Scoped Workspace Files", "enabled": cfg.tool_mode == "real" and cfg.enable_real_files, "env_flag": "RAPHAEL_ENABLE_REAL_FILES"},
+            {"id": "tasks", "label": "SQLite Personal Tasks", "enabled": cfg.tool_mode == "real" and cfg.enable_real_tasks, "env_flag": "RAPHAEL_ENABLE_REAL_TASKS"},
+            {"id": "email", "label": "Real Email (IMAP/SMTP)", "enabled": cfg.tool_mode == "real" and cfg.enable_real_email, "env_flag": "RAPHAEL_ENABLE_REAL_EMAIL"},
+            {"id": "browser", "label": "Isolated Playwright Browser", "enabled": cfg.tool_mode == "real" and cfg.enable_real_browser, "env_flag": "RAPHAEL_ENABLE_REAL_BROWSER"},
+            {"id": "social", "label": "Official-API Social Media", "enabled": cfg.tool_mode == "real" and cfg.enable_real_social, "env_flag": "RAPHAEL_ENABLE_REAL_SOCIAL"},
+            {"id": "shell", "label": "Allowlisted Shell (ADMIN)", "enabled": cfg.tool_mode == "real" and cfg.enable_real_shell, "env_flag": "RAPHAEL_ENABLE_REAL_SHELL"},
+        ],
+        "enabled_tools": enabled_tools,
+        "vault_secrets": list_configured_secrets(),
+    }
+
+
+@app.post("/connectors/email/test")
+def test_email_connector_endpoint(request: Request):
+    """Verify SMTP TLS login without sending any email or returning credentials."""
+    identity = authenticate_request(request)
+    require_permission(identity, "tools:email_send")
+    from app.tools.real.email_connector import test_smtp_connection
+    try:
+        return test_smtp_connection()
+    except RuntimeError as err:
+        return {"ok": False, "error": str(err)}
+
+
+@app.post("/connectors/email/test-imap")
+def test_email_imap_endpoint(request: Request):
+    """Verify IMAP SSL login and inbox count without reading bodies or returning credentials."""
+    identity = authenticate_request(request)
+    require_permission(identity, "tools:email_read")
+    from app.tools.real.email_connector import test_imap_connection
+    try:
+        return test_imap_connection()
+    except RuntimeError as err:
+        return {"ok": False, "error": str(err)}
+
+
+@app.post("/connectors/browser/login")
+async def open_browser_login_endpoint(request: Request):
+    """Launch visible isolated Chromium (data/browser_profile/) for manual user sign-in."""
+    identity = authenticate_request(request)
+    require_permission(identity, "tools:browser_read")
+    url = "https://accounts.google.com"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("url"):
+            url = str(body["url"]).strip()
+    except Exception:
+        pass
+    from app.tools.real.browser_connector import open_isolated_login_browser
+    try:
+        return open_isolated_login_browser(url=url)
+    except (RuntimeError, ValueError) as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
+
+@app.get("/ui/audit")
+def get_ui_audit_events(request: Request, limit: int = 40):
+    """Return recent masked audit events for the Workbench UI drawer."""
+    identity = authenticate_request(request)
+    if identity.is_dev_fallback:
+        require_permission(identity, "approvals:read")
+    else:
+        require_permission(identity, "admin:manage")
+    capped = max(1, min(int(limit), 100))
+    events = get_audit_events(limit=capped)
+    return {"count": len(events), "events": [e.model_dump() for e in reversed(events)]}
+
+
+@app.get("/events/stream/{session_id}")
+async def stream_session_events(session_id: str, request: Request):
+    """Stream real-time masked security/firewall audit events for a session via SSE."""
+    identity = authenticate_request(request)
+    require_permission(identity, "chat:execute")
+
+    async def event_generator():
+        seen_ids: set[str] = set()
+        # Seed with existing events so only new or recent session events emit cleanly
+        for ev in get_audit_events(limit=50):
+            if ev.correlation_id == session_id:
+                seen_ids.add(ev.audit_id)
+        yield f"event: connected\ndata: {json.dumps({'session_id': session_id})}\n\n"
+        while True:
+            if await request.is_disconnected():
+                break
+            emitted = False
+            for ev in get_audit_events(limit=60):
+                if ev.correlation_id == session_id and ev.audit_id not in seen_ids:
+                    seen_ids.add(ev.audit_id)
+                    payload = json.dumps({
+                        "event_type": ev.event_type.value if hasattr(ev.event_type, "value") else str(ev.event_type),
+                        "tool_name": ev.tool_name,
+                        "policy_decision": ev.policy_decision,
+                        "risk_score": ev.risk_score,
+                        "outcome": ev.outcome,
+                        "timestamp": ev.timestamp,
+                    })
+                    yield f"event: audit\ndata: {payload}\n\n"
+                    emitted = True
+            if not emitted:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/agent/stop/{session_id}")
+def stop_agent_session(session_id: str, request: Request):
+    """Emergency kill switch: halt active loop and revoke all pending approvals for session_id."""
+    identity = authenticate_request(request)
+    require_permission(identity, "chat:execute")
+    trigger_kill_switch(session_id)
+    revoked = revoke_all_pending(session_id)
+    log_audit_event(
+        event_type=AuditEventType.APPROVAL_REJECTED,
+        policy_decision=Decision.BLOCK,
+        outcome="emergency_kill_switch",
+        risk_score=0,
+        correlation_id=session_id,
+        user_id=identity.user_id,
+        details={"revoked_pending_approvals": revoked},
+    )
+    return {"status": "stopped", "session_id": session_id, "revoked_approvals": revoked}
+
+
+def _require_vault_access(identity) -> None:
+    if not identity.is_dev_fallback:
+        require_permission(identity, "admin:manage")
+
+
+@app.get("/vault/secrets")
+def vault_list_endpoint(request: Request):
+    """List managed vault secret names and configured booleans (never returns secret values)."""
+    identity = authenticate_request(request)
+    _require_vault_access(identity)
+    return {"secrets": list_configured_secrets()}
+
+
+@app.post("/vault/secrets")
+async def vault_set_endpoint(request: Request):
+    """Store a connector credential in the OS keyring / vault (never echoed back or logged)."""
+    identity = authenticate_request(request)
+    _require_vault_access(identity)
+    body = await request.json()
+    name = str(body.get("name", "")).strip().upper()
+    value = str(body.get("value", "")).strip()
+    try:
+        backend = set_secret(name, value)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+    log_audit_event(
+        event_type=AuditEventType.APPROVAL_CREATED,
+        policy_decision=Decision.ALLOW,
+        outcome="vault_secret_updated",
+        risk_score=0,
+        user_id=identity.user_id,
+        details={"secret_name": name, "backend": backend},
+    )
+    return {"status": "saved", "name": name, "backend": backend}
+
+
+@app.delete("/vault/secrets/{secret_name}")
+def vault_delete_endpoint(secret_name: str, request: Request):
+    """Delete a secret from the OS keyring / vault."""
+    identity = authenticate_request(request)
+    _require_vault_access(identity)
+    removed = delete_secret(secret_name)
+    return {"status": "deleted" if removed else "not_found", "name": secret_name.upper()}
 
 
 @app.get("/", response_class=HTMLResponse)

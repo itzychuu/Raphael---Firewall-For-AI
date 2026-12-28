@@ -127,6 +127,26 @@ def scan_text_for_dlp(text: str) -> List[DLPFinding]:
             desc="Sensitive employee compensation record detected",
         )
 
+    # 7. Exact dynamic secret matching against OS vault / env secrets (including base64 & URL-encoded)
+    try:
+        from app.security.vault import get_secret_variants_for_dlp
+        for secret_variant in get_secret_variants_for_dlp():
+            search_start = 0
+            while True:
+                idx = text.find(secret_variant, search_start)
+                if idx == -1:
+                    break
+                add_finding(
+                    cat=DLPFindingCategory.API_KEY,
+                    start=idx,
+                    end=idx + len(secret_variant),
+                    sens=DataSensitivity.RESTRICTED.value,
+                    desc="Configured vault secret (or encoded variant) detected",
+                )
+                search_start = idx + len(secret_variant)
+    except Exception:
+        pass
+
     # Sort findings in order of appearance
     findings.sort(key=lambda x: (x.start, -(x.end - x.start)))
     return findings

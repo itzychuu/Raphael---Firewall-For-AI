@@ -239,6 +239,7 @@ class ChatResponse(BaseModel):
     reason: Optional[str] = None
     confirmation_token: Optional[str] = None
     output_inspection: Optional[Dict[str, Any]] = None
+    tainted: bool = False
 
 
 class HealthResponse(BaseModel):
@@ -275,6 +276,7 @@ class ApprovalRecordResponse(BaseModel):
     resolved_by: Optional[str] = None
     resolution_reason: Optional[str] = None
     confirmation_token: Optional[str] = None
+    preview: Optional[str] = None
 
 
 class ApprovalDecisionRequest(BaseModel):

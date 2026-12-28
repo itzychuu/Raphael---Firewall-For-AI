@@ -7,6 +7,18 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_csv(name: str) -> List[str]:
+    raw = os.getenv(name, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 @dataclass
 class RaphaelSettings:
     env: str = "development"
@@ -22,6 +34,22 @@ class RaphaelSettings:
     ollama_model: str = "qwen3:4b-instruct"
     max_request_bytes: int = 65536
     cors_origins: List[str] = field(default_factory=list)
+    # Real Agent Mode & Per-Connector Toggles (all OFF by default)
+    tool_mode: str = "mock"
+    enable_real_files: bool = False
+    enable_real_tasks: bool = False
+    enable_real_email: bool = False
+    enable_real_browser: bool = False
+    enable_real_social: bool = False
+    enable_real_shell: bool = False
+    workspace_root: str = os.path.join("data", "workspace")
+    browser_profile_dir: str = os.path.join("data", "browser_profile")
+    browser_allow_domains: List[str] = field(default_factory=list)
+    email_allowed_recipients: List[str] = field(default_factory=list)
+    shell_allowed_commands: List[str] = field(default_factory=lambda: ["git", "python", "dir", "ls", "whoami", "date"])
+    quarantine_reader_enabled: bool = False
+    quarantine_reader_provider: str = "ollama"
+    quarantine_reader_model: str = ""
 
 
 def load_settings() -> RaphaelSettings:
@@ -37,6 +65,10 @@ def load_settings() -> RaphaelSettings:
     else:
         cors_origins = []
 
+    tool_mode = os.getenv("RAPHAEL_TOOL_MODE", "mock").strip().lower()
+    if tool_mode not in ("mock", "real"):
+        tool_mode = "mock"
+
     return RaphaelSettings(
         env=env,
         auth_mode=auth_mode,
@@ -51,6 +83,21 @@ def load_settings() -> RaphaelSettings:
         ollama_model=os.getenv("RAPHAEL_OLLAMA_MODEL", "qwen3:4b-instruct").strip(),
         max_request_bytes=int(os.getenv("RAPHAEL_MAX_REQUEST_BYTES", "65536")),
         cors_origins=cors_origins,
+        tool_mode=tool_mode,
+        enable_real_files=_env_bool("RAPHAEL_ENABLE_REAL_FILES", False),
+        enable_real_tasks=_env_bool("RAPHAEL_ENABLE_REAL_TASKS", False),
+        enable_real_email=_env_bool("RAPHAEL_ENABLE_REAL_EMAIL", False),
+        enable_real_browser=_env_bool("RAPHAEL_ENABLE_REAL_BROWSER", False),
+        enable_real_social=_env_bool("RAPHAEL_ENABLE_REAL_SOCIAL", False),
+        enable_real_shell=_env_bool("RAPHAEL_ENABLE_REAL_SHELL", False),
+        workspace_root=os.getenv("RAPHAEL_WORKSPACE_ROOT", os.path.join("data", "workspace")).strip(),
+        browser_profile_dir=os.getenv("RAPHAEL_BROWSER_PROFILE_DIR", os.path.join("data", "browser_profile")).strip(),
+        browser_allow_domains=_env_csv("RAPHAEL_BROWSER_ALLOW_DOMAINS"),
+        email_allowed_recipients=_env_csv("RAPHAEL_EMAIL_ALLOWED_RECIPIENTS"),
+        shell_allowed_commands=_env_csv("RAPHAEL_SHELL_ALLOWED_COMMANDS") or ["git", "python", "dir", "ls", "whoami", "date"],
+        quarantine_reader_enabled=_env_bool("RAPHAEL_QUARANTINE_READER", False),
+        quarantine_reader_provider=os.getenv("RAPHAEL_QUARANTINE_PROVIDER", "ollama").strip().lower(),
+        quarantine_reader_model=os.getenv("RAPHAEL_QUARANTINE_MODEL", "").strip(),
     )
 
 
